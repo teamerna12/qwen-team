@@ -141,8 +141,29 @@ TOOLS: list[dict[str, Any]] = [
                 "use_worktree": {"type": "boolean", "default": True, "description": "Run in isolated git worktree"},
                 "base_ref": {"type": "string", "description": "Optional base git ref (default: origin/<default> or HEAD)"},
                 "max_minutes": {"type": "integer", "default": 45},
+                "codex_model": {
+                    "type": "string",
+                    "description": (
+                        "Optional Codex model override when escalating "
+                        "(e.g. gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6.1-sol, "
+                        "gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-luna, gpt-6.2-sol-light)"
+                    ),
+                },
+                "codex_reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh"]},
             },
             "required": ["task", "workspace_dir"],
+        },
+    },
+    {
+        "name": "qwen_team_resume",
+        "description": "Resume a paused or stopped qwen-team pipeline run from its saved checkpoint.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string", "description": "Run ID to resume"},
+                "workspace_dir": {"type": "string", "description": "Absolute path to target git repository"},
+            },
+            "required": ["run_id", "workspace_dir"],
         },
     },
 ]
@@ -162,11 +183,26 @@ def _err(req_id: Any, code: int, message: str) -> None:
     _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
 
 
+def _opt_int(args: dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key)
+    return int(val) if val is not None else default
+
+
+def _opt_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    val = args.get(key)
+    return bool(val) if val is not None else default
+
+
+def _opt_str(args: dict[str, Any], key: str, default: str) -> str:
+    val = args.get(key)
+    return str(val) if val is not None else default
+
+
 def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     try:
         if name == "qwen_status":
-            ensure = bool(args.get("ensure_running", False))
-            prof = args.get("model_profile", "auto")
+            ensure = _opt_bool(args, "ensure_running", False)
+            prof = _opt_str(args, "model_profile", "auto")
             res = qwen_agent.ensure_server_running(profile=prof) if ensure else qwen_agent.get_status()
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
 
@@ -175,10 +211,10 @@ def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 prompt=args["prompt"],
                 system_prompt=args.get("system_prompt"),
                 file_paths=args.get("file_paths"),
-                reasoning_effort=args.get("reasoning_effort", "low"),
-                max_tokens=int(args.get("max_tokens", 2048)),
-                auto_start=bool(args.get("auto_start", True)),
-                model_profile=args.get("model_profile", "auto"),
+                reasoning_effort=_opt_str(args, "reasoning_effort", "low"),
+                max_tokens=_opt_int(args, "max_tokens", 2048),
+                auto_start=_opt_bool(args, "auto_start", True),
+                model_profile=_opt_str(args, "model_profile", "auto"),
             )
             return {"content": [{"type": "text", "text": res["content"]}]}
 
@@ -188,10 +224,10 @@ def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 workspace_dir=args["workspace_dir"],
                 allowed_files=args.get("allowed_files"),
                 validation_command=args.get("validation_command"),
-                max_iterations=int(args.get("max_iterations", 15)),
-                reasoning_effort=args.get("reasoning_effort", "low"),
-                auto_start=bool(args.get("auto_start", True)),
-                model_profile=args.get("model_profile", "auto"),
+                max_iterations=_opt_int(args, "max_iterations", 15),
+                reasoning_effort=_opt_str(args, "reasoning_effort", "low"),
+                auto_start=_opt_bool(args, "auto_start", True),
+                model_profile=_opt_str(args, "model_profile", "auto"),
             )
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
 
@@ -201,12 +237,23 @@ def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             res = qwen_team.run_pipeline(
                 task=args["task"],
                 workspace_dir=args["workspace_dir"],
-                local_only=bool(args.get("local_only", False)),
-                start_codex=bool(args.get("start_codex", False)),
-                no_pr=bool(args.get("no_pr", False)),
-                use_worktree=bool(args.get("use_worktree", True)),
+                local_only=_opt_bool(args, "local_only", False),
+                start_codex=_opt_bool(args, "start_codex", False),
+                no_pr=_opt_bool(args, "no_pr", False),
+                use_worktree=_opt_bool(args, "use_worktree", True),
                 base_ref=args.get("base_ref"),
-                max_minutes=int(args.get("max_minutes", 45)),
+                max_minutes=_opt_int(args, "max_minutes", 45),
+                codex_model=args.get("codex_model"),
+                codex_reasoning_effort=args.get("codex_reasoning_effort"),
+            )
+            return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
+
+        if name == "qwen_team_resume":
+            import qwen_team  # noqa: E402
+
+            res = qwen_team.resume_pipeline(
+                workspace_dir=args["workspace_dir"],
+                run_id=args["run_id"],
             )
             return {"content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}]}
 

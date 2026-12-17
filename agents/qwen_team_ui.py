@@ -51,8 +51,8 @@ DASHBOARD_HTML = """<!doctype html>
   .full { grid-column:1 / -1; }
   .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:8px; }
   label { font-size:12px; color:var(--muted); display:block; margin-top:8px; font-weight:500; }
-  input, textarea { width:100%; background:#ffffff; color:var(--text); border:1px solid #cbd5e1; border-radius:6px; padding:8px; font-family:inherit; }
-  input:focus, textarea:focus { outline:2px solid #bae6fd; border-color:var(--accent); }
+  input, textarea, select { width:100%; background:#ffffff; color:var(--text); border:1px solid #cbd5e1; border-radius:6px; padding:8px; font-family:inherit; }
+  input:focus, textarea:focus, select:focus { outline:2px solid #bae6fd; border-color:var(--accent); }
   button { background:var(--accent); color:#ffffff; border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
   button:hover { background:var(--accent-hover); }
   button.danger { background:var(--err); color:#ffffff; }
@@ -95,6 +95,25 @@ DASHBOARD_HTML = """<!doctype html>
     <input id="cwdInput" value="C:\\Qwen" />
     <label>Task Prompt</label>
     <textarea id="taskInput" rows="3" placeholder="Describe the feature or bug fix..."></textarea>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div>
+        <label>Codex Model</label>
+        <select id="codexModelInput">
+          <option value="">Default (config.toml)</option>
+          __CODEX_MODEL_OPTIONS__
+        </select>
+      </div>
+      <div>
+        <label>Codex Reasoning Effort</label>
+        <select id="codexEffortSelect">
+          <option value="">Default (config.toml)</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+        </select>
+      </div>
+    </div>
     <div class="row">
       <label style="margin:0"><input type="checkbox" id="noPrChk" style="width:auto" /> --no-pr</label>
       <label style="margin:0"><input type="checkbox" id="localOnlyChk" style="width:auto" /> --local-only</label>
@@ -137,30 +156,83 @@ async function pollStatus() {
     const v = s.vram || {};
     const swap = s.llama_swap_running ? ('RUNNING (' + (s.running_models || []).join(', ') + ')') : 'STOPPED';
     const lock = s.gpu_lock && s.gpu_lock.locked ? ('LOCKED by ' + s.gpu_lock.run_id + ' (PID ' + s.gpu_lock.pid + ')') : 'FREE';
-    document.getElementById('statusBox').innerHTML =
-      `<div>GPU: <b>${v.gpu || 'n/a'}</b> — ${v.used_mib || 0} / ${v.total_mib || 0} MiB (free ${v.free_mib || 0} MiB)</div>` +
-      `<div>llama-swap: <b>${swap}</b></div>` +
-      `<div>GPU Lock: <b>${lock}</b></div>`;
+    const box = document.getElementById('statusBox');
+    box.textContent = '';
+    const rows = [
+      ['GPU: ', `${v.gpu || 'n/a'} — ${v.used_mib || 0} / ${v.total_mib || 0} MiB (free ${v.free_mib || 0} MiB)`],
+      ['llama-swap: ', swap],
+      ['GPU Lock: ', lock],
+    ];
+    for (const [label, val] of rows) {
+      const div = document.createElement('div');
+      div.appendChild(document.createTextNode(label));
+      const b = document.createElement('b');
+      b.textContent = val;
+      div.appendChild(b);
+      box.appendChild(div);
+    }
     const sb = document.getElementById('stopBadge');
     sb.textContent = s.stop_latch ? 'STOP: ACTIVE' : 'STOP: OFF';
     sb.className = 'pill ' + (s.stop_latch ? 'err' : 'ok');
 
     const tbody = document.getElementById('runsBody');
+    tbody.textContent = '';
     const runs = s.recent_runs || [];
     if (!runs.length) {
-      tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No runs yet</td></tr>';
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.style.color = 'var(--muted)';
+      td.textContent = 'No runs yet';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
     } else {
-      tbody.innerHTML = runs.map(r => `<tr>
-        <td><code>${r.run_id || ''}</code></td>
-        <td><span class="pill ${r.status==='completed'?'ok':(r.status==='held'||r.status==='paused'?'warn':'')}">${r.status || ''}</span></td>
-        <td>${r.stage || ''}</td>
-        <td><code>${r.branch || ''}</code></td>
-        <td>${(r.task || '').replace(/</g,'&lt;')}</td>
-        <td>
-          <button class="secondary" onclick="inspectRun('${r.run_id}','${(r.repo_dir||'').replace(/\\\\/g,'\\\\\\\\')}')">Inspect</button>
-          <button class="secondary" onclick="resumeRun('${r.run_id}','${(r.repo_dir||'').replace(/\\\\/g,'\\\\\\\\')}')">Resume</button>
-        </td>
-      </tr>`).join('');
+      for (const r of runs) {
+        const tr = document.createElement('tr');
+
+        const tdId = document.createElement('td');
+        const codeId = document.createElement('code');
+        codeId.textContent = r.run_id || '';
+        tdId.appendChild(codeId);
+        tr.appendChild(tdId);
+
+        const tdSt = document.createElement('td');
+        const pill = document.createElement('span');
+        pill.className = 'pill ' + (r.status === 'completed' ? 'ok' : ((r.status === 'held' || r.status === 'paused') ? 'warn' : ''));
+        pill.textContent = r.status || '';
+        tdSt.appendChild(pill);
+        tr.appendChild(tdSt);
+
+        const tdStage = document.createElement('td');
+        tdStage.textContent = r.stage || '';
+        tr.appendChild(tdStage);
+
+        const tdBr = document.createElement('td');
+        const codeBr = document.createElement('code');
+        codeBr.textContent = r.branch || '';
+        tdBr.appendChild(codeBr);
+        tr.appendChild(tdBr);
+
+        const tdTask = document.createElement('td');
+        tdTask.textContent = r.task || '';
+        tr.appendChild(tdTask);
+
+        const tdAct = document.createElement('td');
+        const btnInsp = document.createElement('button');
+        btnInsp.className = 'secondary';
+        btnInsp.textContent = 'Inspect';
+        btnInsp.addEventListener('click', () => inspectRun(r.run_id || '', r.repo_dir || ''));
+        const btnRes = document.createElement('button');
+        btnRes.className = 'secondary';
+        btnRes.style.marginLeft = '6px';
+        btnRes.textContent = 'Resume';
+        btnRes.addEventListener('click', () => resumeRun(r.run_id || '', r.repo_dir || ''));
+        tdAct.appendChild(btnInsp);
+        tdAct.appendChild(btnRes);
+        tr.appendChild(tdAct);
+
+        tbody.appendChild(tr);
+      }
     }
   } catch (e) {
     document.getElementById('statusBox').textContent = 'Status error: ' + e.message;
@@ -187,9 +259,11 @@ async function launchRun() {
   const task = document.getElementById('taskInput').value.trim();
   const no_pr = document.getElementById('noPrChk').checked;
   const local_only = document.getElementById('localOnlyChk').checked;
+  const codex_model = document.getElementById('codexModelInput').value.trim();
+  const codex_reasoning_effort = document.getElementById('codexEffortSelect').value.trim();
   const msg = document.getElementById('launchMsg');
   try {
-    const res = await api('POST', '/api/runs', { cwd, task, no_pr, local_only });
+    const res = await api('POST', '/api/runs', { cwd, task, no_pr, local_only, codex_model, codex_reasoning_effort });
     msg.textContent = 'Started run ' + res.run_id + ' (PID ' + res.pid + ')';
     pollStatus();
   } catch (e) { msg.textContent = 'Error: ' + e.message; }
@@ -292,6 +366,14 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _has_valid_token(self) -> bool:
+        token = (self.headers.get("X-Qwen-Token") or "").strip()
+        if not token:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+        return bool(token and hmac.compare_digest(token, self.server.ui_token))
+
     def _check_mutation_security(self) -> tuple[bool, dict[str, Any]]:
         if not self._check_host_header():
             return False, {}
@@ -301,12 +383,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": f"Forbidden Origin: {origin}"})
             return False, {}
 
-        token = (self.headers.get("X-Qwen-Token") or "").strip()
-        if not token:
-            auth = (self.headers.get("Authorization") or "").strip()
-            if auth.lower().startswith("bearer "):
-                token = auth[7:].strip()
-        if not token or not hmac.compare_digest(token, self.server.ui_token):
+        if not self._has_valid_token():
             self._send_json(403, {"error": "Invalid or missing X-Qwen-Token"})
             return False, {}
 
@@ -315,7 +392,14 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             self._send_json(415, {"error": "Content-Type must be application/json"})
             return False, {}
 
-        length = int(self.headers.get("Content-Length") or "0")
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length"})
+            return False, {}
+        if length < 0 or length > 1_048_576:
+            self._send_json(413, {"error": "Request body too large or invalid Content-Length"})
+            return False, {}
         body_raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
             body = json.loads(body_raw.decode("utf-8") or "{}")
@@ -351,7 +435,15 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     return
 
         if parsed.path == "/":
-            html = DASHBOARD_HTML.replace("__QWEN_TOKEN_JSON__", json.dumps(self.server.ui_token))
+            model_opts = "\n          ".join(
+                f'<option value="{slug}">{label}</option>' for slug, label in qwen_team.RECOMMENDED_CODEX_MODELS
+            )
+            # Only embed ui_token automatically on loopback; remote binds must supply token out-of-band
+            embed_token = self.server.ui_token if self.server.bound_host in ("127.0.0.1", "localhost", "::1") else ""
+            safe_token_json = json.dumps(embed_token).replace("</", "<\\/")
+            html = DASHBOARD_HTML.replace("__QWEN_TOKEN_JSON__", safe_token_json).replace(
+                "__CODEX_MODEL_OPTIONS__", model_opts
+            )
             self._send_html(200, html)
             return
 
@@ -379,8 +471,13 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path.startswith("/api/runs/"):
-            run_id = urllib.parse.unquote(parsed.path[len("/api/runs/") :]).strip("/")
-            if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+            if not self._has_valid_token():
+                self._send_json(403, {"error": "Invalid or missing X-Qwen-Token"})
+                return
+            raw_run_id = urllib.parse.unquote(parsed.path[len("/api/runs/") :]).strip("/")
+            try:
+                run_id = qwen_team.validate_run_id(raw_run_id)
+            except ValueError:
                 self._send_json(400, {"error": "Invalid run_id"})
                 return
             cwd = (qs.get("cwd") or [""])[0].strip()
@@ -447,13 +544,19 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             if not cwd or not task:
                 self._send_json(400, {"error": "Both cwd and task are required"})
                 return
+            try:
+                codex_model = qwen_team.validate_codex_model(body.get("codex_model"))
+                codex_effort = qwen_team.validate_codex_effort(body.get("codex_reasoning_effort"))
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             with self.server.launch_lock:
                 if self._is_busy():
                     self._send_json(409, {"error": "GPU or pipeline is currently busy"})
                     return
                 py = qwen_team.resolve_python_exe()
                 rid = time.strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
-                cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "run", "-p", task, "--cwd", cwd]
+                cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "run", "--run-id", rid, "-p", task, "--cwd", cwd]
                 if body.get("local_only"):
                     cmd.append("--local-only")
                 if body.get("no_pr"):
@@ -462,15 +565,24 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     cmd.append("--start-codex")
                 if body.get("no_worktree"):
                     cmd.append("--no-worktree")
+                if codex_model:
+                    cmd += ["--codex-model", codex_model]
+                if codex_effort:
+                    cmd += ["--codex-reasoning", codex_effort]
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
                 self.server.active_proc = proc
                 self._send_json(202, {"run_id": rid, "pid": proc.pid, "status": "launched"})
             return
 
         if parsed.path.startswith("/api/runs/") and parsed.path.endswith("/resume"):
-            run_id = urllib.parse.unquote(parsed.path[len("/api/runs/") : -len("/resume")]).strip("/")
+            raw_run_id = urllib.parse.unquote(parsed.path[len("/api/runs/") : -len("/resume")]).strip("/")
             cwd = str(body.get("cwd") or "").strip()
-            if not run_id or not cwd:
+            try:
+                run_id = qwen_team.validate_run_id(raw_run_id)
+            except ValueError:
+                self._send_json(400, {"error": "Invalid run_id"})
+                return
+            if not cwd:
                 self._send_json(400, {"error": "run_id and cwd are required"})
                 return
             with self.server.launch_lock:
@@ -487,8 +599,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/queue":
             cwd = str(body.get("cwd") or "").strip()
             queue_file = str(body.get("queue_file") or "").strip()
-            if not cwd or not queue_file:
-                self._send_json(400, {"error": "cwd and queue_file are required"})
+            if not cwd or not queue_file or queue_file.startswith("-"):
+                self._send_json(400, {"error": "Valid cwd and queue_file are required"})
                 return
             with self.server.launch_lock:
                 if self._is_busy():
@@ -547,8 +659,12 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8088)
     parser.add_argument("--token", default=None)
+    parser.add_argument("--allow-remote", action="store_true", help="Explicitly allow non-loopback --host bind")
     parser.add_argument("--open", action="store_true", dest="open_browser")
     args = parser.parse_args()
+
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.allow_remote:
+        raise SystemExit("Refusing to bind non-loopback host without --allow-remote (Windows Firewall is disabled).")
 
     srv = create_server(host=args.host, port=args.port, token=args.token)
     actual_port = srv.server_address[1]

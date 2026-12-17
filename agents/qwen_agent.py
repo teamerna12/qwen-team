@@ -92,11 +92,12 @@ SKIP_DIRS = {
 BLOCKED_FILENAME_PATTERNS = (
     re.compile(r"(^|[\\/])\.env($|\.)", re.IGNORECASE),
     re.compile(r"\.(pem|key|pfx|p12|kdbx|jks)$", re.IGNORECASE),
-    re.compile(r"(^|[\\/])id_(rsa|ed25519|ecdsa)", re.IGNORECASE),
+    re.compile(r"(^|[\\/])id_(rsa|ed25519|ecdsa)$", re.IGNORECASE),
     re.compile(
-        r"(^|[\\/])(\.npmrc|\.pypirc|\.netrc|\.git-credentials|gateway\.key|auth\.json|token\.json)$",
+        r"(^|[\\/])(\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.envrc|\.pgpass|\.htpasswd|gateway\.key|auth\.json|token\.json)$",
         re.IGNORECASE,
     ),
+    re.compile(r"\.(ppk|p8)$", re.IGNORECASE),
     re.compile(r"(^|[\\/])\.git([\\/]|$)", re.IGNORECASE),
 )
 
@@ -112,14 +113,15 @@ BLOCKED_SHELL_PATTERNS = (
     re.compile(r"(\.ssh|\.aws|\.codex|\.gemini|\.env|gateway\.key)", re.IGNORECASE),
 )
 
-SHELL_METACHAR_RE = re.compile(r"[;|&`><\r\n]|\$\(")
+SHELL_METACHAR_RE = re.compile(r"[;|&`><(){}$%\r\n]")
 
 INLINE_EVAL_BLOCK_PATTERNS = (
     re.compile(r"(^|[\s\\/])(python|python3|py)(\.exe)?\s+.*\s-c\b", re.IGNORECASE),
     re.compile(r"(^|[\s\\/])(python|python3|py)(\.exe)?\s+-c\b", re.IGNORECASE),
     re.compile(r"(^|[\s\\/])(python|python3|py)(\.exe)?\s+-m\s+(pip|http\.server)\b", re.IGNORECASE),
-    re.compile(r"(^|[\s\\/])node(\.exe)?\s+(--eval|-e|-p)\b", re.IGNORECASE),
-    re.compile(r"(^|[\s\\/])npx(\.cmd|\.exe)?\s+-y\b", re.IGNORECASE),
+    re.compile(r"(^|[\s\\/])node(\.exe)?\b.*\s(--eval|-e|--print|-p|--require|-r)\b", re.IGNORECASE),
+    re.compile(r"(^|[\s\\/])npx(\.cmd|\.exe)?\b.*\s(-y|--yes)\b", re.IGNORECASE),
+    re.compile(r"(^|[\s\\/])git(\.exe)?\s+diff\b.*\s--output(?:=|\s)", re.IGNORECASE),
     re.compile(r"(^|[\s\\/])(powershell|pwsh)(\.exe)?\b", re.IGNORECASE),
     re.compile(r"(^|[\s\\/])cmd(\.exe)?(\s+/c\b|\b)", re.IGNORECASE),
 )
@@ -143,8 +145,8 @@ COMPACTION_KEEP_RECENT_TOOLS = 4
 
 
 def is_unc_path(raw_path: str | Path) -> bool:
-    s = str(raw_path).strip()
-    return s.startswith("\\\\") or s.startswith("//")
+    s = str(raw_path).strip().replace("/", "\\")
+    return s.startswith("\\\\")
 
 
 def is_profile_installed(profile: str) -> bool:
@@ -163,24 +165,43 @@ def is_profile_installed(profile: str) -> bool:
 
 
 def get_process_create_time(pid: int) -> int | None:
-    """Return Win32 FILETIME 64-bit process creation timestamp for pid, or None if unavailable/dead."""
+    """Return Win32 FILETIME 64-bit process creation timestamp for pid, -1 if alive (access denied), or None if dead."""
     if pid <= 0:
         return None
     if os.name == "nt":
+        from ctypes import wintypes
+
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        ERROR_ACCESS_DENIED = 5
 
         class FILETIME(ctypes.Structure):
-            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+            ctypes.POINTER(FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
+            if ctypes.get_last_error() == ERROR_ACCESS_DENIED:
+                return -1
             return None
         try:
-            exit_code = ctypes.c_uint32(0)
+            exit_code = wintypes.DWORD(0)
             if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                # STILL_ACTIVE == 259
-                if exit_code.value != 259:
+                if exit_code.value != 259:  # STILL_ACTIVE
                     return None
             ct, et, kt, ut = FILETIME(), FILETIME(), FILETIME(), FILETIME()
             if not kernel32.GetProcessTimes(
@@ -201,6 +222,9 @@ def is_process_alive(pid: int, expected_create_time: int | None = None) -> bool:
     ct = get_process_create_time(pid)
     if ct is None:
         return False
+    if ct == -1:
+        # Process exists (e.g. elevated), cannot read timestamp — fail closed as alive
+        return True
     if expected_create_time is not None and ct != expected_create_time:
         return False
     return True
@@ -598,7 +622,7 @@ def _resolve_in_workspace(raw_path: str, workspace: Path) -> Path:
 
 
 def _normalize_allowed(allowed_files: list[str] | None, workspace: Path) -> set[Path] | None:
-    if not allowed_files:
+    if allowed_files is None:
         return None
     out: set[Path] = set()
     for item in allowed_files:
@@ -643,6 +667,21 @@ def _normalize_exe_token(tok: str) -> str:
     return base
 
 
+def _is_safe_allowlisted_exe_token(raw_tok: str) -> tuple[bool, str]:
+    cleaned = raw_tok.strip().strip('"').strip("'")
+    low = cleaned.lower()
+    if low.endswith((".ps1", ".bat", ".cmd")):
+        return False, f"Script executable extension is blocked under allowlist policy: {cleaned}"
+    if "/" in cleaned or "\\" in cleaned or ":" in cleaned:
+        p = Path(cleaned)
+        if not p.is_absolute():
+            return False, f"Relative path executable is blocked under allowlist policy: {cleaned}"
+        norm = _normalize_exe_token(cleaned)
+        if norm not in ("python", "py"):
+            return False, f"Path-qualified executable '{cleaned}' is blocked under allowlist policy."
+    return True, "ok"
+
+
 def validate_shell_command(
     cmd: str,
     shell_allowlist: list[str] | None = None,
@@ -664,7 +703,7 @@ def validate_shell_command(
 
     if shell_allowlist is not None:
         if SHELL_METACHAR_RE.search(raw):
-            return False, "Shell metacharacters or chaining operators are blocked under allowlist policy."
+            return False, "Shell metacharacters or subexpression operators are blocked under allowlist policy."
         for rx in INLINE_EVAL_BLOCK_PATTERNS:
             if rx.search(raw):
                 return False, f"Inline script execution is blocked under allowlist policy: {rx.pattern}"
@@ -676,7 +715,38 @@ def validate_shell_command(
         if not tokens:
             return False, "Empty command tokens."
 
+        for tok in tokens:
+            if is_unc_path(tok.strip('"').strip("'")):
+                return False, f"UNC path argument is blocked under allowlist policy: {tok}"
+
+        exe_ok, exe_reason = _is_safe_allowlisted_exe_token(tokens[0])
+        if not exe_ok:
+            return False, exe_reason
+
         norm_tokens = [_normalize_exe_token(tokens[0])] + [t.strip('"').strip("'").lower() for t in tokens[1:]]
+
+        # Post-quote-strip dangerous flag checks on normalized tokens
+        exe_norm = norm_tokens[0]
+        rest = norm_tokens[1:]
+        if exe_norm == "node":
+            for t in rest:
+                if t in ("-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--loader", "--experimental-loader") or t.startswith(
+                    ("--eval=", "--print=", "--require=", "--import=", "--loader=", "--experimental-loader=")
+                ):
+                    return False, f"Node eval/loader flag '{t}' is blocked under allowlist policy."
+        elif exe_norm == "npx":
+            if any(t in ("-y", "--yes") for t in rest):
+                return False, "npx auto-install flag (-y/--yes) is blocked under allowlist policy."
+        elif exe_norm in ("python", "py"):
+            if any(t in ("-c", "--command") for t in rest):
+                return False, "Python inline execution (-c) is blocked under allowlist policy."
+            for i in range(len(rest) - 1):
+                if rest[i] == "-m" and rest[i + 1] in ("pip", "http.server"):
+                    return False, f"Python module '-m {rest[i + 1]}' is blocked under allowlist policy."
+        elif exe_norm == "git":
+            for t in rest:
+                if t in ("--output", "--no-index", "--ext-diff") or t.startswith("--output="):
+                    return False, f"Git flag '{t}' is blocked under allowlist policy."
 
         matched = False
         for rule in shell_allowlist:
@@ -692,6 +762,40 @@ def validate_shell_command(
             return False, f"Command '{norm_tokens[0]}' is not permitted by shell_allowlist."
 
     return True, "ok"
+
+
+def _parse_direct_argv(
+    cmd: str,
+    extra_env: dict[str, str] | None = None,
+    workspace: Path | None = None,
+) -> list[str]:
+    import shutil
+
+    tokens = [t.strip('"').strip("'") for t in shlex.split(cmd, posix=False)]
+    if not tokens:
+        return tokens
+    exe = tokens[0]
+    if not Path(exe).is_absolute():
+        search_path = (extra_env or {}).get("PATH") or os.environ.get("PATH")
+        resolved = shutil.which(exe, path=search_path)
+        if resolved:
+            rp = Path(resolved).resolve()
+            if workspace is not None:
+                ws_res = workspace.resolve()
+                try:
+                    rel = rp.relative_to(ws_res)
+                    rel_posix = str(rel).replace("\\", "/").lower()
+                    if not (
+                        rel_posix.startswith(".venv/scripts/")
+                        or rel_posix.startswith("venv/scripts/")
+                        or rel_posix.startswith("node_modules/.bin/")
+                    ):
+                        raise ValueError(f"Blocked workspace-local executable hijack: {rp}")
+                except ValueError as exc:
+                    if "hijack" in str(exc):
+                        raise
+            tokens[0] = str(rp)
+    return tokens
 
 
 def _run_process_tree(
@@ -727,14 +831,30 @@ def _run_process_tree(
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
+    max_stream_bytes = 2 * 1024 * 1024
 
     def _reader(stream: Any, bucket: list[bytes]) -> None:
+        total = 0
         try:
             while True:
                 chunk = stream.read(4096)
                 if not chunk:
                     break
-                bucket.append(chunk)
+                if total < max_stream_bytes:
+                    bucket.append(chunk[: max_stream_bytes - total])
+                    total += len(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _writer(stream: Any, text: str) -> None:
+        try:
+            stream.write(text.encode("utf-8"))
+            stream.flush()
         except Exception:
             pass
         finally:
@@ -749,16 +869,8 @@ def _run_process_tree(
     t_err.start()
 
     if stdin_text is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_text.encode("utf-8"))
-            proc.stdin.flush()
-        except Exception:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
+        t_in = threading.Thread(target=_writer, args=(proc.stdin, stdin_text), daemon=True)
+        t_in.start()
 
     timed_out = False
     try:
@@ -1004,18 +1116,29 @@ class WorkspaceToolbox:
 
             if name == "ListFiles":
                 pat = args.get("pattern", "**/*")
-                if is_unc_path(pat):
-                    raise ValueError(f"UNC pattern '{pat}' is blocked.")
+                if (
+                    is_unc_path(pat)
+                    or Path(pat).is_absolute()
+                    or bool(Path(pat).anchor)
+                    or bool(Path(pat).drive)
+                    or str(pat).startswith(("/", "\\"))
+                    or ".." in Path(pat).parts
+                ):
+                    raise ValueError(f"Unsafe ListFiles pattern '{pat}' is blocked.")
                 matches: list[str] = []
                 for raw in glob.iglob(str(self.workspace / pat), recursive=True):
-                    rp = Path(raw)
-                    if rp.is_file():
+                    rp = Path(raw).resolve()
+                    if not rp.is_file() or _is_blocked_path(rp):
+                        continue
+                    try:
                         rel = rp.relative_to(self.workspace)
-                        if any(part in SKIP_DIRS for part in rel.parts):
-                            continue
-                        matches.append(str(rel).replace("\\", "/"))
-                        if len(matches) >= 300:
-                            break
+                    except ValueError:
+                        continue
+                    if any(part in SKIP_DIRS for part in rel.parts):
+                        continue
+                    matches.append(str(rel).replace("\\", "/"))
+                    if len(matches) >= 300:
+                        break
                 return "\n".join(sorted(matches)) if matches else "(no matches)"
 
             if name == "Grep":
@@ -1023,6 +1146,15 @@ class WorkspaceToolbox:
                 rel_target = args.get("path") or "."
                 target = _resolve_in_workspace(rel_target, self.workspace)
                 include = args.get("include") or "*"
+                if (
+                    is_unc_path(include)
+                    or Path(include).is_absolute()
+                    or bool(Path(include).anchor)
+                    or bool(Path(include).drive)
+                    or str(include).startswith(("/", "\\"))
+                    or ".." in Path(include).parts
+                ):
+                    raise ValueError(f"Unsafe Grep include pattern '{include}' is blocked.")
                 files = (
                     [target]
                     if target.is_file()
@@ -1030,13 +1162,17 @@ class WorkspaceToolbox:
                 )
                 hits: list[str] = []
                 for f in files:
-                    if not f.is_file() or _is_blocked_path(f):
+                    try:
+                        rf = f.resolve()
+                        rel = rf.relative_to(self.workspace)
+                    except Exception:
                         continue
-                    rel = f.relative_to(self.workspace)
+                    if not rf.is_file() or _is_blocked_path(rf):
+                        continue
                     if any(part in SKIP_DIRS for part in rel.parts):
                         continue
                     try:
-                        for idx, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                        for idx, line in enumerate(rf.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                             if rx.search(line):
                                 hits.append(f"{str(rel).replace(chr(92), '/')}:{idx}: {line[:240]}")
                                 if len(hits) >= 200:
@@ -1058,7 +1194,12 @@ class WorkspaceToolbox:
                 if not ok:
                     self._audit({"tool": "RunCommand", "command": cmd, "policy_decision": f"deny: {reason}"})
                     return f"ERROR: Command blocked by safety policy: {reason}"
-                res = _run_process_tree(cmd, cwd=self.workspace, timeout=self.command_timeout, env=self.extra_env)
+                exec_target: str | list[str] = (
+                    _parse_direct_argv(cmd, self.extra_env, workspace=self.workspace)
+                    if self.shell_allowlist is not None
+                    else cmd
+                )
+                res = _run_process_tree(exec_target, cwd=self.workspace, timeout=self.command_timeout, env=self.extra_env)
                 self._audit(
                     {
                         "tool": "RunCommand",
@@ -1095,16 +1236,25 @@ def _resolve_active_model(
 
 
 def _compact_tool_messages(messages: list[dict[str, Any]], keep_recent: int = COMPACTION_KEEP_RECENT_TOOLS) -> int:
-    """Compact older role=='tool' message contents in-place. Returns number of messages compacted."""
+    """Compact older role=='tool' contents and large assistant Write/Edit tool_call args in-place."""
     tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    if len(tool_indices) <= keep_recent:
-        return 0
     compacted = 0
-    for idx in tool_indices[:-keep_recent]:
-        content = messages[idx].get("content") or ""
-        if content != "[compacted earlier tool output — re-read file if needed]":
-            messages[idx]["content"] = "[compacted earlier tool output — re-read file if needed]"
-            compacted += 1
+    if len(tool_indices) > keep_recent:
+        cutoff = tool_indices[-keep_recent] if keep_recent > 0 else len(messages)
+        for idx in tool_indices[:-keep_recent] if keep_recent > 0 else tool_indices:
+            content = messages[idx].get("content") or ""
+            if content != "[compacted earlier tool output — re-read file if needed]":
+                messages[idx]["content"] = "[compacted earlier tool output — re-read file if needed]"
+                compacted += 1
+        for idx in range(cutoff):
+            m = messages[idx]
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                for tc in m["tool_calls"]:
+                    fn = (tc.get("function") or {}).get("name")
+                    raw_args = (tc.get("function") or {}).get("arguments") or ""
+                    if fn in ("Write", "Edit") and len(raw_args) > 1000:
+                        tc["function"]["arguments"] = json.dumps({"compacted": True, "tool": fn})
+                        compacted += 1
     return compacted
 
 
@@ -1151,7 +1301,7 @@ def ask_qwen(
         if ws_path is not None:
             p = _resolve_in_workspace(raw, ws_path)
         else:
-            p = Path(raw)
+            p = Path(raw).resolve()
             if _is_blocked_path(p):
                 raise ValueError(f"Access to protected path '{p}' is blocked.")
         if p.exists() and p.is_file() and not _is_blocked_path(p):
@@ -1359,8 +1509,13 @@ def run_coding_task(
                 "output": f"ERROR: Validation command blocked by safety policy: {reason}",
             }
         else:
+            val_exec: str | list[str] = (
+                _parse_direct_argv(validation_command, extra_env, workspace=ws)
+                if shell_allowlist is not None
+                else validation_command
+            )
             vr = _run_process_tree(
-                validation_command,
+                val_exec,
                 cwd=ws,
                 timeout=command_timeout,
                 env=extra_env,

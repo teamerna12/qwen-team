@@ -9,6 +9,8 @@
     "max_context_disk_bytes_for_model_override": 122880,
     "max_minutes": 45,
     "codex_timeout_seconds": 900,
+    "codex_model": "",
+    "codex_reasoning_effort": "",
     "command_timeout_seconds": 120,
     "prewarm_timeout_seconds": 300
   },
@@ -72,9 +74,9 @@
   ],
   "secret_filename_regexes": [
     "(^|[\\\\/])\\.env($|\\.)",
-    "\\.(pem|key|pfx|p12|kdbx|jks)$",
-    "(^|[\\\\/])id_(rsa|ed25519|ecdsa)",
-    "(^|[\\\\/])(\\.npmrc|\\.pypirc|\\.netrc|\\.git-credentials|gateway\\.key|auth\\.json|token\\.json)$",
+    "\\.(pem|key|pfx|p12|kdbx|jks|ppk|p8)$",
+    "(^|[\\\\/])id_(rsa|ed25519|ecdsa)$",
+    "(^|[\\\\/])(\\.npmrc|\\.pypirc|\\.netrc|\\.git-credentials|\\.envrc|\\.pgpass|\\.htpasswd|gateway\\.key|auth\\.json|token\\.json)$",
     "(^|[\\\\/])\\.git([\\\\/]|$)"
   ],
   "secret_content_regexes": [
@@ -84,10 +86,13 @@
     "glpat-[A-Za-z0-9_-]{20,}",
     "hf_[A-Za-z0-9]{25,}",
     "AIza[0-9A-Za-z_-]{35}",
-    "AKIA[0-9A-Z]{16}",
+    "(?:AKIA|ASIA)[0-9A-Z]{16}",
+    "xox[baprs]-[A-Za-z0-9-]{10,}",
+    "npm_[A-Za-z0-9]{20,}",
+    "pypi-[A-Za-z0-9_-]{20,}",
     "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}",
     "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
-    "(?i)(?:AccountKey|SharedAccessSignature|password|pwd|api[_-]?key|client[_-]?secret)\\s*[:=]\\s*['\"]?[^\\s'\";]{8,}",
+    "(?i)(?:AccountKey|SharedAccessSignature|password|pwd|api[_-]?key|client[_-]?secret)\\s*[:=]\\s*['\"]?[^\\s'\";()]{8,}",
     "://[^/\\s:@]+:[^/\\s@]+@"
   ]
 }

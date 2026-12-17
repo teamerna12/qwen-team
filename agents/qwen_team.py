@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -41,6 +42,19 @@ GPU_LOCK_PATH = ROOT_DIR / ".gpu.lock"
 STOP_LATCH_PATH = ROOT_DIR / "STOP"
 RECENT_RUNS_PATH = ROOT_DIR / ".qwen-team-recent.json"
 
+RECOMMENDED_CODEX_MODELS: tuple[tuple[str, str], ...] = (
+    ("gpt-6.3-astra", "GPT-6.3 Astra"),
+    ("gpt-6.2-astra", "GPT-6.2 Astra"),
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("gpt-6.1-sol", "GPT-6.1 Sol"),
+    ("gpt-6-astra", "GPT-6 Astra"),
+    ("gpt-6-sol", "GPT-6 Sol"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+    ("gpt-5.6-luna", "GPT-5.6 Luna"),
+    ("gpt-6.2-sol-light", "GPT-6.2 Sol Light"),
+)
+
 DEFAULT_POLICY: dict[str, Any] = {
     "version": 2,
     "escalation_policy": {
@@ -52,6 +66,8 @@ DEFAULT_POLICY: dict[str, Any] = {
         "max_context_disk_bytes_for_model_override": 122880,
         "max_minutes": 45,
         "codex_timeout_seconds": 900,
+        "codex_model": "",
+        "codex_reasoning_effort": "",
         "command_timeout_seconds": 120,
         "prewarm_timeout_seconds": 300,
     },
@@ -129,6 +145,34 @@ ASSERTION_RE = re.compile(r"\b(assert|assertEqual|assertTrue|assertFalse|assertR
 
 class StagePauseError(RuntimeError):
     """Raised when a stage must pause cleanly and checkpoint state for resume."""
+
+
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+CODEX_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+VALID_CODEX_EFFORTS = ("", "low", "medium", "high", "xhigh")
+
+
+def validate_run_id(run_id: str) -> str:
+    rid = (run_id or "").strip()
+    if not rid or rid in (".", "..") or rid.startswith((".", "-")) or ".." in rid or not RUN_ID_RE.match(rid):
+        raise ValueError(f"Invalid run_id: {run_id!r}")
+    return rid
+
+
+def validate_codex_model(model: str | None) -> str:
+    m = (model or "").strip()
+    if not m:
+        return ""
+    if m.startswith("-") or not CODEX_MODEL_RE.match(m) or any(c in m for c in '&|^%<>!"\r\n'):
+        raise ValueError(f"Invalid codex_model: {model!r}")
+    return m
+
+
+def validate_codex_effort(effort: str | None) -> str:
+    e = (effort or "").strip().lower()
+    if e not in VALID_CODEX_EFFORTS:
+        raise ValueError(f"Invalid codex_reasoning_effort: {effort!r}")
+    return e
 
 
 def _utc_now() -> str:
@@ -800,6 +844,57 @@ def detect_test_cheating(diff_text: str, test_file_globs: list[str] | None = Non
     return {"passed": len(violations) == 0, "violations": violations}
 
 
+def _list_porcelain_files(ws: Path) -> list[tuple[str, str]]:
+    """Return list of (xy_status, rel_path) with untracked dirs expanded (-uall -z, no C-quoting)."""
+    r = _git(ws, ["-c", "core.quotePath=false", "status", "--porcelain", "-uall", "-z"])
+    if r["exit_code"] != 0:
+        return []
+    entries = r["stdout"].split("\0")
+    out: list[tuple[str, str]] = []
+    idx = 0
+    while idx < len(entries):
+        item = entries[idx]
+        idx += 1
+        if len(item) < 4:
+            continue
+        xy = item[:2]
+        path = item[3:]
+        if xy[0] in ("R", "C") and idx < len(entries):
+            # In -z porcelain, rename/copy has dest then orig; skip orig
+            idx += 1
+        norm = path.replace("\\", "/")
+        if norm == ".qwen-team" or norm.startswith(".qwen-team/"):
+            continue
+        out.append((xy, norm))
+    return out
+
+
+def _get_full_diff_and_untracked(ws: Path, base_sha: str, max_untracked_bytes: int = 200_000) -> tuple[str, int]:
+    """Return (unified_diff_including_untracked_text_files, untracked_line_count)."""
+    tracked = _git(ws, ["diff", base_sha])["stdout"]
+    extra_diffs: list[str] = []
+    untracked_lines = 0
+    for xy, rel in _list_porcelain_files(ws):
+        if xy != "??":
+            continue
+        p = ws / rel
+        if not p.exists() or not p.is_file():
+            continue
+        try:
+            raw = p.read_bytes()
+            if b"\x00" in raw[:4096]:
+                continue  # skip binary
+            text = raw[:max_untracked_bytes].decode("utf-8", errors="replace")
+            lines = text.splitlines()
+            untracked_lines += len(lines)
+            body = "\n".join(f"+{ln}" for ln in lines)
+            extra_diffs.append(f"diff --git a/{rel} b/{rel}\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n{body}\n")
+        except OSError:
+            continue
+    full_diff = tracked + ("\n" + "".join(extra_diffs) if extra_diffs else "")
+    return full_diff, untracked_lines
+
+
 def check_blast_radius(ws: Path, base_sha: str, policy: dict[str, Any]) -> dict[str, Any]:
     limits = policy.get("blast_radius") or DEFAULT_POLICY["blast_radius"]
     max_lines = int(limits.get("max_diff_lines", 2000))
@@ -813,6 +908,9 @@ def check_blast_radius(ws: Path, base_sha: str, policy: dict[str, Any]) -> dict[
             for col in (parts[0], parts[1]):
                 if col.isdigit():
                     changed_lines += int(col)
+
+    _, untracked_lines = _get_full_diff_and_untracked(ws, base_sha)
+    changed_lines += untracked_lines
 
     ds = _git(ws, ["diff", "--name-status", base_sha])
     deleted_files = 0
@@ -882,6 +980,8 @@ class RunContext:
     start_codex: bool = False
     no_pr: bool = False
     max_minutes: int = 45
+    codex_model: str | None = None
+    codex_reasoning_effort: str | None = None
     stop_latch_path: Path = STOP_LATCH_PATH
     state: dict[str, Any] = dataclasses.field(default_factory=dict)
     started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
@@ -931,12 +1031,12 @@ class RunContext:
 
 
 def reset_worktree_to_base(ctx: RunContext, tag: str) -> Path:
-    diff_res = _git(ctx.workspace_dir, ["diff", "HEAD"])
+    full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, "HEAD")
     status_res = _git(ctx.workspace_dir, ["status", "--short"])
     archive = ctx.run_dir / f"{tag}.diff"
-    atomic_write_text(archive, f"# git status --short\n{status_res['stdout']}\n# git diff HEAD\n{diff_res['stdout']}")
+    atomic_write_text(archive, f"# git status --short\n{status_res['stdout']}\n# full diff HEAD\n{full_diff}")
     _git(ctx.workspace_dir, ["reset", "--hard", ctx.base_sha])
-    _git(ctx.workspace_dir, ["clean", "-fd"])
+    _git(ctx.workspace_dir, ["clean", "-fd", "-e", ".qwen-team"])
     ctx.audit({"stage": ctx.state.get("stage"), "action": "reset_worktree_to_base", "archive": str(archive)})
     return archive
 
@@ -944,7 +1044,6 @@ def reset_worktree_to_base(ctx: RunContext, tag: str) -> Path:
 def _prewarm_profile(ctx: RunContext, profile: str) -> str:
     alias = qwen_agent.MODEL_PROFILES[profile]["alias"]
     timeout = int(ctx.policy["escalation_policy"].get("prewarm_timeout_seconds", 300))
-    os.environ["QWEN_TEAM_CHILD"] = "1"
     st = qwen_agent.ensure_server_running(ctx.base_url, profile=profile)
     if st.get("llama_swap"):
         qwen_agent.prewarm_model(ctx.base_url, alias, timeout=timeout)
@@ -958,6 +1057,7 @@ def _call_structured_json(
     system_prompt: str,
     model_profile: str = "qwen4",
 ) -> dict[str, Any]:
+    ctx.check_stop_or_budget()
     alias = _prewarm_profile(ctx, model_profile)
     try:
         res = qwen_agent.ask_qwen(
@@ -971,7 +1071,9 @@ def _call_structured_json(
             model_profile=model_profile,
             response_format={"type": "json_object"},
         )
-    except Exception:
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (400, 422):
+            raise
         res = qwen_agent.ask_qwen(
             prompt=prompt,
             system_prompt=system_prompt,
@@ -987,6 +1089,7 @@ def _call_structured_json(
     try:
         return extract_json_object(raw)
     except Exception:
+        ctx.check_stop_or_budget()
         # 1 JSON-repair turn with reasoning_effort="off"
         repair_res = qwen_agent.ask_qwen(
             prompt=f"Convert the following output into a single valid JSON object ONLY (no markdown, no explanation):\n\n{raw}",
@@ -1013,7 +1116,10 @@ def _call_structured_json(
 def compute_effective_context_tokens(ws: Path, plan: dict[str, Any], policy: dict[str, Any]) -> dict[str, int]:
     disk_bytes = 0
     for rel in plan.get("allowed_files") or []:
-        p = ws / rel
+        try:
+            p = qwen_agent._resolve_in_workspace(str(rel), ws)
+        except ValueError:
+            continue
         if p.exists() and p.is_file():
             try:
                 disk_bytes += p.stat().st_size
@@ -1053,6 +1159,9 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": "plan", "model": alias, **ev}),
     )
+    if explore.get("stopped"):
+        ctx.check_stop_or_budget()
+        raise StagePauseError("Plan exploration stopped.")
 
     plan_prompt = (
         f"Task:\n{ctx.task}\n\n"
@@ -1114,7 +1223,7 @@ def stage_code(ctx: RunContext, attempt: int, feedback: str = "", extra_allowed:
     res = qwen_agent.run_coding_task(
         task=task_prompt,
         workspace_dir=str(ctx.workspace_dir),
-        allowed_files=allowed or None,
+        allowed_files=allowed,
         validation_command=plan.get("validation_command") or None,
         max_iterations=15,
         reasoning_effort="low",
@@ -1129,9 +1238,12 @@ def stage_code(ctx: RunContext, attempt: int, feedback: str = "", extra_allowed:
         audit_hook=lambda ev: ctx.audit({"stage": f"code_{attempt}", "model": alias, **ev}),
         command_timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
     )
+    if res.get("stopped"):
+        ctx.check_stop_or_budget()
+        raise StagePauseError(f"Coder stopped on attempt {attempt}.")
 
-    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
-    atomic_write_text(ctx.run_dir / f"changes_attempt_{attempt}.diff", diff_res["stdout"])
+    full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
+    atomic_write_text(ctx.run_dir / f"changes_attempt_{attempt}.diff", full_diff)
     atomic_write_json(ctx.run_dir / f"coder_report_attempt_{attempt}.json", res)
     ctx.audit({"stage": f"code_{attempt}", "model": alias, "files_changed": res.get("files_changed", [])})
     ctx.save_state()
@@ -1180,11 +1292,17 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
         audit_hook=lambda ev: ctx.audit({"stage": f"test_{attempt}", "model": alias, **ev}),
         command_timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
     )
+    if res.get("stopped"):
+        ctx.check_stop_or_budget()
+        raise StagePauseError(f"Tester stopped on attempt {attempt}.")
 
-    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
-    cheat = detect_test_cheating(diff_res["stdout"], test_globs)
+    full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
+    cheat = detect_test_cheating(full_diff, test_globs)
     val = res.get("validation")
-    val_passed = True if val is None else bool(val.get("passed"))
+    if val_cmd:
+        val_passed = bool(val and val.get("passed"))
+    else:
+        val_passed = True if val is None else bool(val.get("passed"))
     passed = val_passed and cheat["passed"]
     err_output = ""
     if val and not val.get("passed"):
@@ -1210,7 +1328,7 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
 
 
 def _write_redacted_codex_handoff(ctx: RunContext, reason: str, triage: dict[str, Any] | None = None) -> Path:
-    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
+    full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
     plan = ctx.state.get("plan") or {}
     body = [
         f"# Codex Escalation Handoff ({ctx.run_id})",
@@ -1220,8 +1338,8 @@ def _write_redacted_codex_handoff(ctx: RunContext, reason: str, triage: dict[str
     ]
     if triage:
         body.append(f"\n## Triage Analysis\n```json\n{json.dumps(triage, indent=2, ensure_ascii=False)}\n```")
-    if diff_res["stdout"].strip():
-        body.append(f"\n## Current Diff (truncated)\n```diff\n{qwen_agent._truncate(diff_res['stdout'], 12000)}\n```")
+    if full_diff.strip():
+        body.append(f"\n## Current Diff (truncated)\n```diff\n{qwen_agent._truncate(full_diff, 12000)}\n```")
 
     redacted = redact_secrets("\n".join(body) + "\n", ctx.policy)
     out = ctx.run_dir / "codex_handoff.md"
@@ -1237,7 +1355,7 @@ def stage_triage(ctx: RunContext, failure_context: str) -> dict[str, Any]:
     ctx.save_state()
 
     alias = _prewarm_profile(ctx, "qwen4")
-    qwen_agent.run_coding_task(
+    explore = qwen_agent.run_coding_task(
         task=f"Read-only triage inspection for failed coding attempts:\n{failure_context[:4000]}",
         workspace_dir=str(ctx.workspace_dir),
         max_iterations=5,
@@ -1250,10 +1368,14 @@ def stage_triage(ctx: RunContext, failure_context: str) -> dict[str, Any]:
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": f"triage_{triage_idx}", "model": alias, **ev}),
     )
+    if explore.get("stopped"):
+        ctx.check_stop_or_budget()
+        raise StagePauseError(f"Triage exploration stopped on triage_{triage_idx}.")
 
     triage_prompt = (
         f"Task:\n{ctx.task}\n\n"
         f"Current Plan:\n{json.dumps(ctx.state.get('plan') or {}, indent=2)}\n\n"
+        f"Triage Exploration Summary:\n{explore.get('summary', '')}\n\n"
         f"Failure Details:\n{failure_context}\n\n"
         "Return a JSON object with keys:\n"
         '- root_cause_category: one of "plan_gap", "implementation_bug", "beyond_local_capability"\n'
@@ -1282,6 +1404,7 @@ def stage_triage(ctx: RunContext, failure_context: str) -> dict[str, Any]:
         and triage.get("decision") == "REPLAN"
         and triage.get("root_cause_category") == "plan_gap"
         and bool(upd)
+        and bool(upd.get("allowed_files"))
         and new_hash != old_hash
     )
     triage["enforced_decision"] = "REPLAN" if can_replan else "ESCALATE"
@@ -1324,21 +1447,26 @@ def stage_codex_escalate(
     if codex_calls >= max_codex:
         raise RuntimeError(f"max_codex_calls ({max_codex}) already reached.")
 
-    handoff_path = _write_redacted_codex_handoff(ctx, reason=reason, triage=triage)
-    pre_diff = ctx.run_dir / f"pre_codex_attempt_{codex_calls + 1}.diff"
-    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
-    atomic_write_text(pre_diff, diff_res["stdout"])
-
-    # Selective reset: reset ONLY on plan_gap or explicit reset_before_codex
-    if root_cause_category == "plan_gap" or reset_before_codex:
-        reset_worktree_to_base(ctx, f"pre_codex_reset_{codex_calls + 1}")
-
     codex_bin = resolve_codex_cmd()
     if not codex_bin:
         ctx.state["status"] = "paused"
         ctx.state["pause_reason"] = "codex.cmd not found"
         ctx.save_state()
         raise StagePauseError("codex.cmd not found")
+
+    eff_codex_model = validate_codex_model(ctx.codex_model or ctx.policy["escalation_policy"].get("codex_model"))
+    eff_codex_effort = validate_codex_effort(
+        ctx.codex_reasoning_effort or ctx.policy["escalation_policy"].get("codex_reasoning_effort")
+    )
+
+    handoff_path = _write_redacted_codex_handoff(ctx, reason=reason, triage=triage)
+    pre_diff = ctx.run_dir / f"pre_codex_attempt_{codex_calls + 1}.diff"
+    full_pre_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
+    atomic_write_text(pre_diff, full_pre_diff)
+
+    # Selective reset: reset ONLY on plan_gap or explicit reset_before_codex
+    if root_cause_category == "plan_gap" or reset_before_codex:
+        reset_worktree_to_base(ctx, f"pre_codex_reset_{codex_calls + 1}")
 
     last_msg_path = ctx.run_dir / "codex_last.md"
     cmd = [
@@ -1351,6 +1479,10 @@ def stage_codex_escalate(
         "--approve-for-me",
         "--ephemeral",
     ]
+    if eff_codex_model:
+        cmd += ["-m", eff_codex_model]
+    if eff_codex_effort:
+        cmd += ["-c", f'model_reasoning_effort="{eff_codex_effort}"']
     if ctx.use_worktree and ctx.worktree_gitdir:
         cmd += ["--add-dir", str(ctx.worktree_gitdir)]
     cmd += ["--output-last-message", str(last_msg_path), "-"]
@@ -1396,8 +1528,9 @@ def stage_codex_escalate(
             val_passed = False
             val_out = f"Blocked validation command: {vreason}"
         else:
+            val_exec: str | list[str] = qwen_agent._parse_direct_argv(val_cmd, ctx.extra_env)
             vr = qwen_agent._run_process_tree(
-                val_cmd,
+                val_exec,
                 cwd=ctx.workspace_dir,
                 timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
                 env=ctx.extra_env,
@@ -1405,7 +1538,7 @@ def stage_codex_escalate(
             val_passed = vr["exit_code"] == 0
             val_out = (vr["stdout"] + "\n" + vr["stderr"]).strip()
 
-    post_diff = _git(ctx.workspace_dir, ["diff", ctx.base_sha])["stdout"]
+    post_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
     cheat = detect_test_cheating(post_diff, ctx.policy.get("test_file_globs"))
     overall_passed = val_passed and cheat["passed"]
 
@@ -1417,6 +1550,7 @@ def stage_codex_escalate(
         "last_message_path": str(last_msg_path),
     }
     atomic_write_json(ctx.run_dir / "codex_result.json", out)
+    ctx.state["codex_succeeded"] = True
     ctx.state["post_codex_validation_passed"] = overall_passed
     ctx.save_state()
     return out
@@ -1429,8 +1563,8 @@ def stage_review(ctx: RunContext, post_codex: bool = False) -> dict[str, Any]:
     ctx.save_state()
 
     alias = _prewarm_profile(ctx, "qwen4")
-    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
-    qwen_agent.run_coding_task(
+    full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
+    explore = qwen_agent.run_coding_task(
         task=f"Read-only code review of changes for task:\n{ctx.task}\nInspect modified files and call done.",
         workspace_dir=str(ctx.workspace_dir),
         max_iterations=6,
@@ -1443,11 +1577,15 @@ def stage_review(ctx: RunContext, post_codex: bool = False) -> dict[str, Any]:
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": stage_label, "model": alias, **ev}),
     )
+    if explore.get("stopped"):
+        ctx.check_stop_or_budget()
+        raise StagePauseError(f"Review exploration stopped on {stage_label}.")
 
     rev_prompt = (
         f"Task:\n{ctx.task}\n\n"
         f"Post-Codex Final Review: {post_codex}\n\n"
-        f"Diff:\n```diff\n{qwen_agent._truncate(diff_res['stdout'], 14000)}\n```\n\n"
+        f"Review Exploration Summary:\n{explore.get('summary', '')}\n\n"
+        f"Diff:\n```diff\n{qwen_agent._truncate(full_diff, 14000)}\n```\n\n"
         "Return a JSON object with keys:\n"
         '- decision: one of "APPROVE", "REVISE", "ESCALATE"\n'
         "- summary (string)\n"
@@ -1509,15 +1647,9 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
 
     # 1. Idempotent commit
     if not pub.get("committed_sha"):
-        st = _git(ctx.workspace_dir, ["status", "--porcelain"])
+        porcelain = _list_porcelain_files(ctx.workspace_dir)
         files_to_add: list[str] = []
-        for line in st["stdout"].splitlines():
-            if not line.strip():
-                continue
-            rel = line[3:].strip()
-            if " -> " in rel:
-                rel = rel.split(" -> ")[-1].strip()
-            rel = rel.strip('"')
+        for _, rel in porcelain:
             if is_secret_filename(rel, ctx.policy):
                 return _hold_run(ctx, f"Secret filename blocked from staging: {rel}")
             files_to_add.append(rel)
@@ -1527,8 +1659,18 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
             if add_res["exit_code"] != 0:
                 return _hold_run(ctx, f"git add failed: {add_res['stderr'].strip()}")
 
+        staged_names = _git(ctx.workspace_dir, ["-c", "core.quotePath=false", "diff", "--cached", "--name-only"])["stdout"].splitlines()
+        for rel in staged_names:
+            rel_norm = rel.strip().replace("\\", "/")
+            if rel_norm and is_secret_filename(rel_norm, ctx.policy):
+                _git(ctx.workspace_dir, ["reset"])
+                return _hold_run(ctx, f"Secret filename blocked in staged index: {rel_norm}")
+
         staged_diff = _git(ctx.workspace_dir, ["diff", "--cached"])["stdout"]
-        secret_hits = scan_text_for_secrets(staged_diff, ctx.policy)
+        added_lines = "\n".join(
+            ln[1:] for ln in staged_diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+        )
+        secret_hits = scan_text_for_secrets(added_lines, ctx.policy)
         if secret_hits:
             _git(ctx.workspace_dir, ["reset"])
             ctx.audit({"stage": "publish", "policy_decision": "deny_secret_scan", "findings": secret_hits})
@@ -1604,6 +1746,17 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
     }
 
 
+def _post_codex_finish(ctx: RunContext, validation_passed: bool) -> dict[str, Any]:
+    post_rev = stage_review(ctx, post_codex=True)
+    decision = str(post_rev.get("decision") or "").upper()
+    if decision == "APPROVE" and validation_passed:
+        return stage_publish_pr(ctx)
+    return _hold_run(
+        ctx,
+        f"Post-Codex gate held (decision={post_rev.get('decision')}, validation={validation_passed}).",
+    )
+
+
 def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
     ep = ctx.policy["escalation_policy"]
     max_code = int(ep.get("max_code_attempts_per_plan", 2))
@@ -1617,67 +1770,100 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
     else:
         plan = ctx.state["plan"]
 
-    # Check if already at publish stage on resume
-    if ctx.state.get("stage") == "publish":
+    # Check resume short-circuits (Publish & strict Post-Codex One-Way Gate)
+    cur_stage = str(ctx.state.get("stage") or "")
+    if cur_stage == "publish":
         return stage_publish_pr(ctx)
+    if cur_stage == "post_codex_review" or ctx.state.get("codex_succeeded"):
+        return _post_codex_finish(ctx, bool(ctx.state.get("post_codex_validation_passed", False)))
+    if int(ctx.state.get("codex_calls", 0)) >= max_codex:
+        return _hold_run(ctx, "Codex escalation already attempted and did not complete; holding local branch.")
 
     # Physical limit or --start-codex pre-escalation ONLY
     effective_tokens = int((plan.get("context_metrics") or {}).get("effective_tokens") or 0)
     if (ctx.start_codex or effective_tokens > max_ctx_tokens) and not ctx.local_only:
-        if int(ctx.state.get("codex_calls", 0)) < max_codex:
-            reason = "--start-codex requested" if ctx.start_codex else f"Context size {effective_tokens} > {max_ctx_tokens}"
-            codex_res = stage_codex_escalate(ctx, reason=reason, root_cause_category="beyond_local_capability")
-            rev = stage_review(ctx, post_codex=True)
-            if rev.get("decision") == "APPROVE" and codex_res.get("validation_passed"):
-                return stage_publish_pr(ctx)
-            return _hold_run(ctx, f"Post-Codex gate held (decision={rev.get('decision')}, validation={codex_res.get('validation_passed')}).")
+        reason = "--start-codex requested" if ctx.start_codex else f"Context size {effective_tokens} > {max_ctx_tokens}"
+        codex_res = stage_codex_escalate(ctx, reason=reason, root_cause_category="beyond_local_capability")
+        return _post_codex_finish(ctx, bool(codex_res.get("validation_passed")))
 
-    # Bounded Local-First Loop
-    feedback = ""
-    extra_allowed: list[str] = []
+    # Bounded Local-First Loop (persisted feedback/extra_allowed/failure_summary for clean resume)
+    feedback = str(ctx.state.get("feedback") or "")
+    extra_allowed: list[str] = list(ctx.state.get("extra_allowed") or [])
+    resume_stage = cur_stage
+
     while True:
         ctx.check_stop_or_budget()
+        plan = ctx.state["plan"]
         cycle_attempt = int(ctx.state.get("cycle_attempt", 0))
         total_attempt = int(ctx.state.get("total_code_attempts", 0))
 
         # Inner Coder -> Tester cycle (max_code_attempts_per_plan)
-        passed_tests = False
+        passed_tests = resume_stage == "review"
+        skip_to_triage = resume_stage.startswith("triage_")
+        pending_test_resume = resume_stage.startswith("test_attempt_") and total_attempt > 0
         last_fp = ctx.state.get("last_error_fingerprint") or ""
-        failure_summary = ""
+        failure_summary = str(ctx.state.get("failure_summary") or "")
+        resume_stage = ""
 
-        while cycle_attempt < max_code:
-            cycle_attempt += 1
-            total_attempt += 1
-            ctx.state["cycle_attempt"] = cycle_attempt
-            ctx.state["total_code_attempts"] = total_attempt
-            ctx.save_state()
+        if not passed_tests and not skip_to_triage:
+            if pending_test_resume:
+                test_res = stage_test(ctx, attempt=total_attempt)
+                if test_res["passed"]:
+                    passed_tests = True
+                else:
+                    failure_summary = test_res.get("error_output") or test_res.get("summary") or "Tests failed."
+                    if test_res.get("new_test_files"):
+                        extra_allowed = list(dict.fromkeys(extra_allowed + test_res["new_test_files"]))
+                    feedback = failure_summary
+                    ctx.state["feedback"] = feedback
+                    ctx.state["extra_allowed"] = extra_allowed
+                    ctx.state["failure_summary"] = failure_summary
+                    ctx.state["last_error_fingerprint"] = test_res.get("error_fingerprint") or ""
+                    last_fp = ctx.state["last_error_fingerprint"]
+                    ctx.save_state()
 
-            code_res = stage_code(ctx, attempt=total_attempt, feedback=feedback, extra_allowed=extra_allowed)
-            if code_res.get("swap_failed"):
-                failure_summary = f"Coder swap failed: {code_res.get('error')}"
-                break
-            if code_res.get("hit_max_iterations"):
-                failure_summary = f"Coder reached max_iterations on attempt {total_attempt}."
-                break
+            while not passed_tests and cycle_attempt < max_code:
+                next_attempt = total_attempt + 1
+                code_res = stage_code(ctx, attempt=next_attempt, feedback=feedback, extra_allowed=extra_allowed)
+                cycle_attempt += 1
+                total_attempt = next_attempt
+                ctx.state["cycle_attempt"] = cycle_attempt
+                ctx.state["total_code_attempts"] = total_attempt
+                ctx.save_state()
 
-            test_res = stage_test(ctx, attempt=total_attempt)
-            if test_res["passed"]:
-                passed_tests = True
-                break
+                if code_res.get("swap_failed"):
+                    failure_summary = f"Coder swap failed: {code_res.get('error')}"
+                    ctx.state["failure_summary"] = failure_summary
+                    ctx.save_state()
+                    break
+                if code_res.get("hit_max_iterations"):
+                    failure_summary = f"Coder reached max_iterations on attempt {total_attempt}."
+                    ctx.state["failure_summary"] = failure_summary
+                    ctx.save_state()
+                    break
 
-            fp = test_res.get("error_fingerprint") or ""
-            failure_summary = test_res.get("error_output") or test_res.get("summary") or "Tests failed."
-            # Blame-inversion guard: allow Coder to fix newly created failing tests
-            if test_res.get("new_test_files"):
-                extra_allowed = list(dict.fromkeys(extra_allowed + test_res["new_test_files"]))
-            feedback = failure_summary
+                test_res = stage_test(ctx, attempt=total_attempt)
+                if test_res["passed"]:
+                    passed_tests = True
+                    break
 
-            if last_fp and fp and fp == last_fp:
-                ctx.audit({"stage": "cycle", "action": "repeated_error_fingerprint", "fingerprint": fp})
-                break
-            last_fp = fp
-            ctx.state["last_error_fingerprint"] = last_fp
-            ctx.save_state()
+                fp = test_res.get("error_fingerprint") or ""
+                failure_summary = test_res.get("error_output") or test_res.get("summary") or "Tests failed."
+                # Blame-inversion guard: allow Coder to fix newly created failing tests
+                if test_res.get("new_test_files"):
+                    extra_allowed = list(dict.fromkeys(extra_allowed + test_res["new_test_files"]))
+                feedback = failure_summary
+                ctx.state["feedback"] = feedback
+                ctx.state["extra_allowed"] = extra_allowed
+                ctx.state["failure_summary"] = failure_summary
+
+                if last_fp and fp and fp == last_fp:
+                    ctx.audit({"stage": "cycle", "action": "repeated_error_fingerprint", "fingerprint": fp})
+                    ctx.save_state()
+                    break
+                last_fp = fp
+                ctx.state["last_error_fingerprint"] = last_fp
+                ctx.save_state()
 
         if passed_tests:
             rev = stage_review(ctx, post_codex=False)
@@ -1693,6 +1879,7 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
                     ctx.state["last_error_fingerprint"] = ""
                     issues = "\n".join(f"- {i}" for i in (rev.get("issues") or []))
                     feedback = f"Reviewer requested revision:\n{rev.get('summary', '')}\n{issues}"
+                    ctx.state["feedback"] = feedback
                     ctx.save_state()
                     continue
                 return _hold_run(ctx, f"Reviewer requested REVISE after max_review_revisions ({max_rev_revisions}).")
@@ -1704,13 +1891,7 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
                         root_cause_category="implementation_bug",
                         reset_before_codex=False,
                     )
-                    post_rev = stage_review(ctx, post_codex=True)
-                    if post_rev.get("decision") == "APPROVE" and codex_res.get("validation_passed"):
-                        return stage_publish_pr(ctx)
-                    return _hold_run(
-                        ctx,
-                        f"Post-Codex gate held (decision={post_rev.get('decision')}, validation={codex_res.get('validation_passed')}).",
-                    )
+                    return _post_codex_finish(ctx, bool(codex_res.get("validation_passed")))
                 return _hold_run(ctx, "Reviewer requested ESCALATE but Codex escalation is unavailable or exhausted.")
             return _hold_run(ctx, f"Unexpected Reviewer decision: {decision}")
 
@@ -1719,15 +1900,20 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
         if triage.get("enforced_decision") == "REPLAN":
             reset_worktree_to_base(ctx, f"abandoned_attempt_{total_attempt}")
             new_plan = triage["updated_plan"]
-            new_plan.setdefault("validation_command", plan.get("validation_command", ""))
+            if not new_plan.get("validation_command"):
+                new_plan["validation_command"] = plan.get("validation_command", "")
             new_plan["context_metrics"] = compute_effective_context_tokens(ctx.workspace_dir, new_plan, ctx.policy)
             atomic_write_json(ctx.run_dir / "plan.json", new_plan)
             ctx.state["plan"] = new_plan
+            plan = new_plan
             ctx.state["replan_count"] = int(ctx.state.get("replan_count", 0)) + 1
             ctx.state["cycle_attempt"] = 0
             ctx.state["last_error_fingerprint"] = ""
             feedback = f"Replanned after triage: {triage.get('root_cause_summary', '')}"
             extra_allowed = []
+            ctx.state["feedback"] = feedback
+            ctx.state["extra_allowed"] = extra_allowed
+            ctx.state["failure_summary"] = ""
             ctx.save_state()
             continue
 
@@ -1742,13 +1928,7 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
             reset_before_codex=bool(triage.get("reset_before_codex", False)),
             triage=triage,
         )
-        post_rev = stage_review(ctx, post_codex=True)
-        if post_rev.get("decision") == "APPROVE" and codex_res.get("validation_passed"):
-            return stage_publish_pr(ctx)
-        return _hold_run(
-            ctx,
-            f"Post-Codex gate held (decision={post_rev.get('decision')}, validation={codex_res.get('validation_passed')}).",
-        )
+        return _post_codex_finish(ctx, bool(codex_res.get("validation_passed")))
 
 
 def run_pipeline(
@@ -1765,12 +1945,18 @@ def run_pipeline(
     skip_doctor: bool = False,
     lock_path: Path = GPU_LOCK_PATH,
     stop_latch_path: Path = STOP_LATCH_PATH,
+    codex_model: str | None = None,
+    codex_reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     if qwen_agent.is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir is blocked: {workspace_dir}")
     repo = Path(workspace_dir).resolve()
     policy = load_policy()
-    rid = run_id or datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
+    rid = validate_run_id(run_id) if run_id else (
+        datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
+    )
+    valid_codex_model = validate_codex_model(codex_model) or None
+    valid_codex_effort = validate_codex_effort(codex_reasoning_effort) or None
 
     if not skip_doctor:
         doc = run_doctor(repo, check_remote=not no_pr, read_only_lock=True, base_url=base_url, local_only=local_only, no_pr=no_pr, lock_path=lock_path)
@@ -1801,6 +1987,8 @@ def run_pipeline(
             start_codex=start_codex,
             no_pr=no_pr,
             max_minutes=eff_minutes,
+            codex_model=valid_codex_model,
+            codex_reasoning_effort=valid_codex_effort,
             stop_latch_path=stop_latch_path,
             state={
                 "run_id": rid,
@@ -1815,11 +2003,15 @@ def run_pipeline(
                 "local_only": local_only,
                 "start_codex": start_codex,
                 "no_pr": no_pr,
+                "max_minutes": eff_minutes,
+                "codex_model": valid_codex_model,
+                "codex_reasoning_effort": valid_codex_effort,
                 "status": "running",
                 "stage": "init",
                 "replan_count": 0,
                 "review_rev_count": 0,
                 "codex_calls": 0,
+                "codex_succeeded": False,
                 "cycle_attempt": 0,
                 "total_code_attempts": 0,
                 "started_at": _utc_now(),
@@ -1847,21 +2039,31 @@ def resume_pipeline(
 ) -> dict[str, Any]:
     if qwen_agent.is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir is blocked: {workspace_dir}")
+    rid = validate_run_id(run_id)
     repo = Path(workspace_dir).resolve()
-    run_dir = repo / ".qwen-team" / "runs" / run_id
+    run_dir = repo / ".qwen-team" / "runs" / rid
     state_path = run_dir / "state.json"
     if not state_path.exists():
         raise FileNotFoundError(f"Run state not found: {state_path}")
     state = json.loads(state_path.read_text(encoding="utf-8"))
+    if state.get("status") in ("completed", "held"):
+        raise RuntimeError(f"Run '{rid}' is already in terminal state '{state.get('status')}' and cannot be resumed.")
+    ws_path = Path(state["workspace_dir"])
+    if not ws_path.exists() or not ws_path.is_dir():
+        raise RuntimeError(f"Worktree/workspace no longer exists: {ws_path}")
+    br_res = _git(ws_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    cur_br = br_res["stdout"].strip()
+    if br_res["exit_code"] != 0 or not cur_br or (state.get("branch") and cur_br != state["branch"]):
+        raise RuntimeError(f"Workspace branch mismatch on resume: expected '{state.get('branch')}', found '{cur_br}'.")
     policy = load_policy()
 
-    with GpuLock(run_id=run_id, lock_path=lock_path):
+    with GpuLock(run_id=rid, lock_path=lock_path):
         state["status"] = "running"
         ctx = RunContext(
-            run_id=run_id,
+            run_id=rid,
             task=state["task"],
             repo_dir=repo,
-            workspace_dir=Path(state["workspace_dir"]),
+            workspace_dir=ws_path,
             run_dir=run_dir,
             branch=state["branch"],
             base_ref=state["base_ref"],
@@ -1874,7 +2076,9 @@ def resume_pipeline(
             local_only=bool(state.get("local_only", False)),
             start_codex=bool(state.get("start_codex", False)),
             no_pr=bool(state.get("no_pr", False)),
-            max_minutes=int(policy["escalation_policy"].get("max_minutes", 45)),
+            max_minutes=int(state.get("max_minutes") or policy["escalation_policy"].get("max_minutes", 45)),
+            codex_model=validate_codex_model(state.get("codex_model")) or None,
+            codex_reasoning_effort=validate_codex_effort(state.get("codex_reasoning_effort")) or None,
             stop_latch_path=stop_latch_path,
             state=state,
         )
@@ -1947,6 +2151,8 @@ def run_queue(
     no_pr: bool = False,
     base_url: str = qwen_agent.DEFAULT_BASE_URL,
 ) -> dict[str, Any]:
+    if qwen_agent.is_unc_path(queue_file) or qwen_agent.is_unc_path(repo_dir):
+        raise ValueError("UNC path blocked in run_queue.")
     qpath = Path(queue_file).resolve()
     repo = Path(repo_dir).resolve()
     results: list[dict[str, Any]] = []
@@ -1998,6 +2204,13 @@ def main() -> None:
     p_run.add_argument("--no-worktree", action="store_true")
     p_run.add_argument("--base", dest="base_ref")
     p_run.add_argument("--max-minutes", type=int)
+    p_run.add_argument("--run-id", dest="run_id", default=None)
+    p_run.add_argument(
+        "--codex-model",
+        default=None,
+        help="Optional Codex model override (e.g. " + ", ".join(slug for slug, _ in RECOMMENDED_CODEX_MODELS) + ")",
+    )
+    p_run.add_argument("--codex-reasoning", default=None, choices=["low", "medium", "high", "xhigh"])
     p_run.add_argument("--skip-doctor", action="store_true")
     p_run.add_argument("--json", action="store_true")
 
@@ -2070,7 +2283,10 @@ def main() -> None:
             use_worktree=not args.no_worktree,
             base_ref=args.base_ref,
             max_minutes=args.max_minutes,
+            run_id=args.run_id,
             skip_doctor=args.skip_doctor,
+            codex_model=args.codex_model,
+            codex_reasoning_effort=args.codex_reasoning,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         sys.exit(0 if res.get("status") in ("completed", "held") else 1)

@@ -8,7 +8,6 @@ REM Usage:
 REM   start-llama-swap.cmd                  (background + open UI)
 REM   start-llama-swap.cmd --no-open        (background, do not open browser)
 REM   start-llama-swap.cmd --foreground     (run in foreground in this terminal)
-REM   start-llama-swap.cmd --lan            (binds 0.0.0.0:8080; requires QWEN_API_KEY)
 REM   start-llama-swap.cmd --port 8080
 setlocal EnableExtensions EnableDelayedExpansion
 title llama-swap Unified Server (C:\Qwen)
@@ -18,6 +17,7 @@ if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "BIN=%ROOT%\bin\llama-swap.exe"
 set "CFG=%ROOT%\llama-swap.yaml"
 set "LOG=%ROOT%\llama-swap.log"
+set "ERRLOG=%ROOT%\llama-swap.err.log"
 set "BIND_HOST=127.0.0.1"
 set "PORT=8080"
 set "LAN_MODE=0"
@@ -43,6 +43,10 @@ if /i "%~1"=="--no-open" (
     goto parse_args
 )
 if /i "%~1"=="--port" (
+    if "%~2"=="" (
+        echo [ERROR] --port requires a numeric port value.
+        exit /b 2
+    )
     set "PORT=%~2"
     shift
     shift
@@ -52,6 +56,12 @@ shift
 goto parse_args
 
 :args_done
+powershell -NoProfile -Command "$p=0; if (-not [int]::TryParse($env:PORT,[ref]$p) -or $p -lt 1 -or $p -gt 65535) { exit 1 }"
+if errorlevel 1 (
+    echo [ERROR] Invalid port: !PORT!
+    if not defined QWEN_NOPAUSE pause
+    exit /b 2
+)
 if not exist "%BIN%" (
     echo [ERROR] Missing llama-swap binary: %BIN%
     if not defined QWEN_NOPAUSE pause
@@ -64,8 +74,9 @@ if not exist "%CFG%" (
 )
 
 if "%LAN_MODE%"=="1" (
-    if not defined QWEN_API_KEY (
-        echo [ERROR] --lan requires QWEN_API_KEY to be set because Windows Firewall is disabled.
+    powershell -NoProfile -Command "if ((Get-Content -LiteralPath $env:CFG -Raw) -notmatch '(?m)^apiKeys\s*:\s*(\[\s*[^\s\]#]+|\r?\n[ \t]+-[ \t]+[^\s#]+)') { exit 1 }"
+    if errorlevel 1 (
+        echo [ERROR] --lan requires non-empty top-level apiKeys configured in %CFG% because Windows Firewall is disabled.
         if not defined QWEN_NOPAUSE pause
         exit /b 2
     )
@@ -93,7 +104,7 @@ echo === Starting llama-swap on http://%BIND_HOST%:%PORT% ===
 echo Config: %CFG%
 echo Log   : %LOG%
 
-powershell -NoProfile -Command "Start-Process -FilePath '%BIN%' -ArgumentList '-config','%CFG%','-listen','%BIND_HOST%:%PORT%' -WindowStyle Hidden -RedirectStandardOutput '%LOG%' -RedirectStandardError '%ROOT%\llama-swap.err.log'"
+powershell -NoProfile -Command "$q=[char]34; $argList = @('-config', ($q + $env:CFG + $q), '-listen', ($env:BIND_HOST + ':' + $env:PORT)); Start-Process -FilePath $env:BIN -ArgumentList $argList -WindowStyle Hidden -RedirectStandardOutput $env:LOG -RedirectStandardError $env:ERRLOG"
 
 set "READY=0"
 for /L %%I in (1,1,20) do (
@@ -106,12 +117,12 @@ for /L %%I in (1,1,20) do (
 
 curl.exe -sf --noproxy "*" -m 2 "http://127.0.0.1:%PORT%/running" >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] llama-swap did not respond on http://127.0.0.1:%PORT%/running. Check %ROOT%\llama-swap.err.log
+    echo [ERROR] llama-swap did not respond on http://127.0.0.1:%PORT%/running. Check %ERRLOG%
     if not defined QWEN_NOPAUSE pause
     exit /b 1
 )
 
-echo READY!
+echo READY
 echo   UI  : http://127.0.0.1:%PORT%/ui/
 echo   API : http://127.0.0.1:%PORT%/v1
 if "%OPEN_UI%"=="1" start "" "http://127.0.0.1:%PORT%/ui/"

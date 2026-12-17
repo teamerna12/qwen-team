@@ -9,6 +9,12 @@ param(
 
 $Root = $PSScriptRoot
 $Bin = Join-Path $Root "bin\llama-server.exe"
+if (-not (Test-Path $Bin)) {
+    throw "Missing llama-server binary: $Bin"
+}
+if ($BindHost -notin @("127.0.0.1", "localhost", "::1") -and $ApiKey -eq "") {
+    throw "Non-loopback -BindHost '$BindHost' requires -ApiKey because Windows Firewall is disabled."
+}
 $ModelDir = Join-Path $Root "models\Qwen3.8-27B-GGUF"
 $Model = Join-Path $ModelDir "Qwen3.8-27B-UD-Q4_K_M.gguf"
 $ExpectedSize = 16564259744
@@ -57,3 +63,4 @@ if ($ApiKey -ne "") {
 
 Write-Host "Starting Qwen3.8-27B server on http://${BindHost}:$Port ..." -ForegroundColor Cyan
 & $Bin @ArgsList
+exit $LASTEXITCODE
