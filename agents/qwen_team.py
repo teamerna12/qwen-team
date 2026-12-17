@@ -57,6 +57,11 @@ RECOMMENDED_CODEX_MODELS: tuple[tuple[str, str], ...] = (
 
 DEFAULT_POLICY: dict[str, Any] = {
     "version": 2,
+    "sandbox": {
+        "isolate_env": True,
+        "runner": "env",
+        "docker_image": "",
+    },
     "escalation_policy": {
         "max_code_attempts_per_plan": 2,
         "max_replan": 1,
@@ -430,14 +435,16 @@ def _compute_qwen_managed_vram(
 
 def run_doctor(
     workspace_dir: str | Path,
-    check_remote: bool = True,
+    check_remote: bool | None = None,
     read_only_lock: bool = True,
     base_url: str = qwen_agent.DEFAULT_BASE_URL,
-    local_only: bool = False,
-    no_pr: bool = False,
+    local_only: bool = True,
+    no_pr: bool = True,
     lock_path: Path = GPU_LOCK_PATH,
 ) -> dict[str, Any]:
     """Run preflight diagnostics. Never mutates .gpu.lock when read_only_lock=True."""
+    if check_remote is None:
+        check_remote = not no_pr
     errors: list[str] = []
     warnings: list[str] = []
     checks: dict[str, Any] = {}
@@ -976,9 +983,9 @@ class RunContext:
     extra_env: dict[str, str]
     policy: dict[str, Any]
     base_url: str = qwen_agent.DEFAULT_BASE_URL
-    local_only: bool = False
+    local_only: bool = True
     start_codex: bool = False
-    no_pr: bool = False
+    no_pr: bool = True
     max_minutes: int = 45
     codex_model: str | None = None
     codex_reasoning_effort: str | None = None
@@ -1005,6 +1012,14 @@ class RunContext:
                 "stage": self.state.get("stage"),
                 "task": self.task[:160],
                 "pr_url": (self.state.get("publish_state") or {}).get("pr_url"),
+                "verification_status": self.state.get("verification_status") or "",
+                "error": (
+                    self.state.get("error")
+                    or self.state.get("hold_reason")
+                    or self.state.get("pause_reason")
+                    or self.state.get("stop_reason")
+                    or ""
+                ),
                 "updated_at": self.state["updated_at"],
             }
         )
@@ -1237,6 +1252,7 @@ def stage_code(ctx: RunContext, attempt: int, feedback: str = "", extra_allowed:
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": f"code_{attempt}", "model": alias, **ev}),
         command_timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
+        sandbox_config=ctx.policy.get("sandbox"),
     )
     if res.get("stopped"):
         ctx.check_stop_or_budget()
@@ -1291,6 +1307,7 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": f"test_{attempt}", "model": alias, **ev}),
         command_timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
+        sandbox_config=ctx.policy.get("sandbox"),
     )
     if res.get("stopped"):
         ctx.check_stop_or_budget()
@@ -1299,13 +1316,20 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
     full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
     cheat = detect_test_cheating(full_diff, test_globs)
     val = res.get("validation")
-    if val_cmd:
-        val_passed = bool(val and val.get("passed"))
+    if val_cmd.strip() and val is not None:
+        verified = True
+        val_passed = bool(val.get("passed"))
+        passed = val_passed and cheat["passed"]
+        verification_status = "verified" if passed else "failed"
     else:
-        val_passed = True if val is None else bool(val.get("passed"))
-    passed = val_passed and cheat["passed"]
+        verified = False
+        val_passed = False
+        passed = False
+        verification_status = "unverified"
     err_output = ""
-    if val and not val.get("passed"):
+    if not verified:
+        err_output = "Unverified: no validation_command was configured or executed; cannot mark tests as passed."
+    elif val and not val.get("passed"):
         err_output = val.get("output") or ""
     if not cheat["passed"]:
         err_output = (err_output + "\nANTI-CHEAT VIOLATIONS:\n" + "\n".join(cheat["violations"])).strip()
@@ -1314,6 +1338,8 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
         "attempt": attempt,
         "model": alias,
         "passed": passed,
+        "verified": verified,
+        "verification_status": verification_status,
         "validation": val,
         "anti_cheat": cheat,
         "new_test_files": res.get("files_changed", []),
@@ -1321,8 +1347,18 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
         "error_fingerprint": _compute_error_fingerprint(err_output) if not passed else "",
         "summary": res.get("summary", ""),
     }
+    ctx.state["verification_status"] = verification_status
     atomic_write_json(ctx.run_dir / f"test_report_attempt_{attempt}.json", report)
-    ctx.audit({"stage": f"test_{attempt}", "model": alias, "passed": passed, "anti_cheat_passed": cheat["passed"]})
+    ctx.audit(
+        {
+            "stage": f"test_{attempt}",
+            "model": alias,
+            "passed": passed,
+            "verified": verified,
+            "verification_status": verification_status,
+            "anti_cheat_passed": cheat["passed"],
+        }
+    )
     ctx.save_state()
     return report
 
@@ -1515,8 +1551,9 @@ def stage_codex_escalate(
 
     # Deterministic validation + test-cheating guard after Codex
     plan = ctx.state.get("plan") or {}
-    val_cmd = plan.get("validation_command") or ""
-    val_passed = True
+    val_cmd = (plan.get("validation_command") or "").strip()
+    verified = False
+    val_passed = False
     val_out = ""
     if val_cmd:
         ok, vreason = qwen_agent.validate_shell_command(
@@ -1525,25 +1562,38 @@ def stage_codex_escalate(
             extra_blocked_patterns=ctx.policy.get("shell_blocklist_regexes"),
         )
         if not ok:
+            verified = True
             val_passed = False
             val_out = f"Blocked validation command: {vreason}"
         else:
-            val_exec: str | list[str] = qwen_agent._parse_direct_argv(val_cmd, ctx.extra_env)
+            val_exec: str | list[str] = qwen_agent._parse_direct_argv(
+                val_cmd,
+                ctx.extra_env,
+                workspace=ctx.workspace_dir,
+            )
             vr = qwen_agent._run_process_tree(
                 val_exec,
                 cwd=ctx.workspace_dir,
                 timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
                 env=ctx.extra_env,
+                sandbox=True,
+                sandbox_config=ctx.policy.get("sandbox"),
             )
+            verified = True
             val_passed = vr["exit_code"] == 0
             val_out = (vr["stdout"] + "\n" + vr["stderr"]).strip()
+    else:
+        val_out = "Unverified: no validation_command was configured; post-Codex validation was not executed."
 
     post_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
     cheat = detect_test_cheating(post_diff, ctx.policy.get("test_file_globs"))
-    overall_passed = val_passed and cheat["passed"]
+    overall_passed = verified and val_passed and cheat["passed"]
+    verification_status = "unverified" if not verified else ("verified" if overall_passed else "failed")
 
     out = {
         "exit_code": res["exit_code"],
+        "verified": verified,
+        "verification_status": verification_status,
         "validation_passed": overall_passed,
         "validation_output": qwen_agent._truncate(val_out, 4000),
         "anti_cheat": cheat,
@@ -1551,6 +1601,7 @@ def stage_codex_escalate(
     }
     atomic_write_json(ctx.run_dir / "codex_result.json", out)
     ctx.state["codex_succeeded"] = True
+    ctx.state["verification_status"] = verification_status
     ctx.state["post_codex_validation_passed"] = overall_passed
     ctx.save_state()
     return out
@@ -1624,10 +1675,34 @@ def _hold_run(ctx: RunContext, reason: str) -> dict[str, Any]:
     }
 
 
+def _unverified_run(ctx: RunContext, reason: str) -> dict[str, Any]:
+    ctx.state["status"] = "unverified"
+    ctx.state["stage"] = "unverified"
+    ctx.state["verification_status"] = "unverified"
+    ctx.state["hold_reason"] = reason
+    ctx.audit({"stage": "unverified", "status": "unverified", "reason": reason})
+    ctx.save_state()
+    return {
+        "run_id": ctx.run_id,
+        "status": "unverified",
+        "verification_status": "unverified",
+        "reason": reason,
+        "branch": ctx.branch,
+        "workspace_dir": str(ctx.workspace_dir),
+    }
+
+
 def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
     ctx.check_stop_or_budget()
     ctx.state["stage"] = "publish"
     ctx.save_state()
+
+    # Never publish without a real passing validation_command execution
+    if ctx.state.get("verification_status") != "verified":
+        return _unverified_run(
+            ctx,
+            "Unverified: refused to publish because no real validation_command test passed.",
+        )
 
     # Protected-branch check
     cur_br = _git(ctx.workspace_dir, ["rev-parse", "--abbrev-ref", "HEAD"])["stdout"].strip()
@@ -1749,6 +1824,11 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
 def _post_codex_finish(ctx: RunContext, validation_passed: bool) -> dict[str, Any]:
     post_rev = stage_review(ctx, post_codex=True)
     decision = str(post_rev.get("decision") or "").upper()
+    if ctx.state.get("verification_status") == "unverified":
+        return _unverified_run(
+            ctx,
+            f"Post-Codex result is Unverified (no validation_command executed; review={post_rev.get('decision')}); stopped before publish.",
+        )
     if decision == "APPROVE" and validation_passed:
         return stage_publish_pr(ctx)
     return _hold_run(
@@ -1808,6 +1888,12 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
         if not passed_tests and not skip_to_triage:
             if pending_test_resume:
                 test_res = stage_test(ctx, attempt=total_attempt)
+                if test_res.get("verification_status") == "unverified":
+                    return _unverified_run(
+                        ctx,
+                        test_res.get("error_output")
+                        or "Unverified: no validation_command configured; stopped before publish.",
+                    )
                 if test_res["passed"]:
                     passed_tests = True
                 else:
@@ -1843,6 +1929,12 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
                     break
 
                 test_res = stage_test(ctx, attempt=total_attempt)
+                if test_res.get("verification_status") == "unverified":
+                    return _unverified_run(
+                        ctx,
+                        test_res.get("error_output")
+                        or "Unverified: no validation_command configured; stopped before publish.",
+                    )
                 if test_res["passed"]:
                     passed_tests = True
                     break
@@ -1931,12 +2023,65 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
         return _post_codex_finish(ctx, bool(codex_res.get("validation_passed")))
 
 
+def _record_failed_run(
+    repo: Path,
+    run_id: str,
+    task: str,
+    stage: str,
+    error_msg: str,
+    local_only: bool = True,
+    start_codex: bool = False,
+    no_pr: bool = True,
+    doctor: dict[str, Any] | None = None,
+) -> None:
+    now = _utc_now()
+    state: dict[str, Any] = {
+        "run_id": run_id,
+        "task": task,
+        "repo_dir": str(repo),
+        "workspace_dir": str(repo),
+        "branch": "",
+        "local_only": local_only,
+        "start_codex": start_codex,
+        "no_pr": no_pr,
+        "status": "failed",
+        "stage": stage,
+        "error": error_msg,
+        "started_at": now,
+        "updated_at": now,
+    }
+    if doctor is not None:
+        state["doctor"] = doctor
+    if repo.exists() and repo.is_dir():
+        try:
+            run_dir = repo / ".qwen-team" / "runs" / run_id
+            run_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(run_dir / "state.json", state)
+        except Exception:
+            pass
+    _update_recent_runs(
+        {
+            "run_id": run_id,
+            "repo_dir": str(repo),
+            "workspace_dir": str(repo),
+            "branch": "",
+            "status": "failed",
+            "stage": stage,
+            "task": task[:160],
+            "pr_url": None,
+            "verification_status": "",
+            "error": error_msg,
+            "updated_at": now,
+        }
+    )
+
+
 def run_pipeline(
     task: str,
     workspace_dir: str | Path,
-    local_only: bool = False,
+    local_only: bool = True,
     start_codex: bool = False,
-    no_pr: bool = False,
+    no_pr: bool = True,
     use_worktree: bool = True,
     base_ref: str | None = None,
     max_minutes: int | None = None,
@@ -1955,16 +2100,43 @@ def run_pipeline(
     rid = validate_run_id(run_id) if run_id else (
         datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
     )
+    if start_codex and local_only:
+        err_msg = "--start-codex requires Cloud Codex to be enabled (--enable-codex / local_only=False)."
+        _record_failed_run(repo, rid, task, stage="preflight", error_msg=err_msg, local_only=local_only, start_codex=start_codex, no_pr=no_pr)
+        raise ValueError(err_msg)
     valid_codex_model = validate_codex_model(codex_model) or None
     valid_codex_effort = validate_codex_effort(codex_reasoning_effort) or None
 
     if not skip_doctor:
         doc = run_doctor(repo, check_remote=not no_pr, read_only_lock=True, base_url=base_url, local_only=local_only, no_pr=no_pr, lock_path=lock_path)
         if not doc["ok"]:
-            raise RuntimeError("Preflight doctor failed: " + "; ".join(doc["errors"]))
+            err_msg = "Preflight doctor failed: " + "; ".join(doc["errors"])
+            _record_failed_run(
+                repo,
+                rid,
+                task,
+                stage="preflight",
+                error_msg=err_msg,
+                local_only=local_only,
+                start_codex=start_codex,
+                no_pr=no_pr,
+                doctor=doc,
+            )
+            raise RuntimeError(err_msg)
 
-    with GpuLock(run_id=rid, lock_path=lock_path):
-        wt = prepare_worktree(repo, run_id=rid, use_worktree=use_worktree, base_ref=base_ref, policy=policy)
+    try:
+        gpu_lock = GpuLock(run_id=rid, lock_path=lock_path)
+        gpu_lock.acquire()
+    except Exception as exc:
+        _record_failed_run(repo, rid, task, stage="preflight", error_msg=str(exc), local_only=local_only, start_codex=start_codex, no_pr=no_pr)
+        raise
+
+    try:
+        try:
+            wt = prepare_worktree(repo, run_id=rid, use_worktree=use_worktree, base_ref=base_ref, policy=policy)
+        except Exception as exc:
+            _record_failed_run(repo, rid, task, stage="init", error_msg=str(exc), local_only=local_only, start_codex=start_codex, no_pr=no_pr)
+            raise
         run_dir = repo / ".qwen-team" / "runs" / rid
         run_dir.mkdir(parents=True, exist_ok=True)
         eff_minutes = int(max_minutes if max_minutes is not None else policy["escalation_policy"].get("max_minutes", 45))
@@ -2028,6 +2200,8 @@ def run_pipeline(
                 "branch": ctx.branch,
                 "workspace_dir": str(ctx.workspace_dir),
             }
+    finally:
+        gpu_lock.release()
 
 
 def resume_pipeline(
@@ -2046,7 +2220,7 @@ def resume_pipeline(
     if not state_path.exists():
         raise FileNotFoundError(f"Run state not found: {state_path}")
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    if state.get("status") in ("completed", "held"):
+    if state.get("status") in ("completed", "held", "failed", "unverified"):
         raise RuntimeError(f"Run '{rid}' is already in terminal state '{state.get('status')}' and cannot be resumed.")
     ws_path = Path(state["workspace_dir"])
     if not ws_path.exists() or not ws_path.is_dir():
@@ -2073,9 +2247,9 @@ def resume_pipeline(
             extra_env=build_extra_env(repo),
             policy=policy,
             base_url=base_url,
-            local_only=bool(state.get("local_only", False)),
+            local_only=bool(state.get("local_only", True)),
             start_codex=bool(state.get("start_codex", False)),
-            no_pr=bool(state.get("no_pr", False)),
+            no_pr=bool(state.get("no_pr", True)),
             max_minutes=int(state.get("max_minutes") or policy["escalation_policy"].get("max_minutes", 45)),
             codex_model=validate_codex_model(state.get("codex_model")) or None,
             codex_reasoning_effort=validate_codex_effort(state.get("codex_reasoning_effort")) or None,
@@ -2147,8 +2321,8 @@ def clean_runs(
 def run_queue(
     queue_file: str | Path,
     repo_dir: str | Path,
-    local_only: bool = False,
-    no_pr: bool = False,
+    local_only: bool = True,
+    no_pr: bool = True,
     base_url: str = qwen_agent.DEFAULT_BASE_URL,
 ) -> dict[str, Any]:
     if qwen_agent.is_unc_path(queue_file) or qwen_agent.is_unc_path(repo_dir):
@@ -2195,12 +2369,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="qwen-team single-GPU multi-agent coding pipeline")
     sub = parser.add_subparsers(dest="cmd")
 
-    p_run = sub.add_parser("run", help="Run a task through the qwen-team pipeline")
+    p_run = sub.add_parser("run", help="Run a task through the qwen-team pipeline (default: local-only + no-pr)")
     p_run.add_argument("-p", "--prompt", required=True)
     p_run.add_argument("--cwd", default=os.getcwd())
-    p_run.add_argument("--local-only", action="store_true")
-    p_run.add_argument("--start-codex", action="store_true")
-    p_run.add_argument("--no-pr", action="store_true")
+    p_run.add_argument("--enable-codex", action="store_true", help="Opt in to Cloud Codex escalation (disabled by default)")
+    p_run.add_argument("--enable-pr", action="store_true", help="Opt in to git push and GitHub Draft PR creation (disabled by default)")
+    p_run.add_argument("--local-only", action="store_true", help="Keep execution local-only (default)")
+    p_run.add_argument("--start-codex", action="store_true", help="Escalate directly to Codex CLI (requires --enable-codex)")
+    p_run.add_argument("--no-pr", action="store_true", help="Skip git push and Draft PR creation (default)")
     p_run.add_argument("--no-worktree", action="store_true")
     p_run.add_argument("--base", dest="base_ref")
     p_run.add_argument("--max-minutes", type=int)
@@ -2214,15 +2390,17 @@ def main() -> None:
     p_run.add_argument("--skip-doctor", action="store_true")
     p_run.add_argument("--json", action="store_true")
 
-    p_res = sub.add_parser("resume", help="Resume a paused or failed run")
+    p_res = sub.add_parser("resume", help="Resume a paused or stopped run")
     p_res.add_argument("--run-id", required=True)
     p_res.add_argument("--cwd", default=os.getcwd())
     p_res.add_argument("--json", action="store_true")
 
     p_doc = sub.add_parser("doctor", help="Run preflight diagnostics")
     p_doc.add_argument("--cwd", default=os.getcwd())
-    p_doc.add_argument("--local-only", action="store_true")
-    p_doc.add_argument("--no-pr", action="store_true")
+    p_doc.add_argument("--enable-codex", action="store_true", help="Check Cloud Codex readiness")
+    p_doc.add_argument("--enable-pr", action="store_true", help="Check GitHub remote / gh auth readiness")
+    p_doc.add_argument("--local-only", action="store_true", help="Skip Cloud Codex checks (default)")
+    p_doc.add_argument("--no-pr", action="store_true", help="Skip GitHub PR checks (default)")
     p_doc.add_argument("--json", action="store_true")
 
     p_st = sub.add_parser("status", help="Show server, lock, and recent run status")
@@ -2233,15 +2411,19 @@ def main() -> None:
     p_cln.add_argument("--older-than", default="7d")
     p_cln.add_argument("--keep", type=int, default=10)
 
-    p_q = sub.add_parser("queue", help="Run sequential batch tasks from a JSONL file")
+    p_q = sub.add_parser("queue", help="Run sequential batch tasks from a JSONL file (default: local-only + no-pr)")
     p_q.add_argument("queue_file")
     p_q.add_argument("--cwd", default=os.getcwd())
-    p_q.add_argument("--local-only", action="store_true")
-    p_q.add_argument("--no-pr", action="store_true")
+    p_q.add_argument("--enable-codex", action="store_true", help="Opt in to Cloud Codex escalation")
+    p_q.add_argument("--enable-pr", action="store_true", help="Opt in to git push and Draft PR creation")
+    p_q.add_argument("--local-only", action="store_true", help="Keep execution local-only (default)")
+    p_q.add_argument("--no-pr", action="store_true", help="Skip git push and Draft PR creation (default)")
 
     args = parser.parse_args()
     if args.cmd == "doctor":
-        res = run_doctor(args.cwd, local_only=args.local_only, no_pr=args.no_pr)
+        eff_local_only = True if args.local_only else (not args.enable_codex)
+        eff_no_pr = True if args.no_pr else (not args.enable_pr)
+        res = run_doctor(args.cwd, check_remote=not eff_no_pr, local_only=eff_local_only, no_pr=eff_no_pr)
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
@@ -2274,27 +2456,33 @@ def main() -> None:
         return
 
     if args.cmd == "run":
-        res = run_pipeline(
-            task=args.prompt,
-            workspace_dir=args.cwd,
-            local_only=args.local_only,
-            start_codex=args.start_codex,
-            no_pr=args.no_pr,
-            use_worktree=not args.no_worktree,
-            base_ref=args.base_ref,
-            max_minutes=args.max_minutes,
-            run_id=args.run_id,
-            skip_doctor=args.skip_doctor,
-            codex_model=args.codex_model,
-            codex_reasoning_effort=args.codex_reasoning,
-        )
+        eff_local_only = True if args.local_only else (not args.enable_codex)
+        eff_no_pr = True if args.no_pr else (not args.enable_pr)
+        try:
+            res = run_pipeline(
+                task=args.prompt,
+                workspace_dir=args.cwd,
+                local_only=eff_local_only,
+                start_codex=args.start_codex,
+                no_pr=eff_no_pr,
+                use_worktree=not args.no_worktree,
+                base_ref=args.base_ref,
+                max_minutes=args.max_minutes,
+                run_id=args.run_id,
+                skip_doctor=args.skip_doctor,
+                codex_model=args.codex_model,
+                codex_reasoning_effort=args.codex_reasoning,
+            )
+        except Exception as exc:
+            print(json.dumps({"run_id": args.run_id, "status": "failed", "error": str(exc)}, indent=2, ensure_ascii=False))
+            sys.exit(1)
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        sys.exit(0 if res.get("status") in ("completed", "held") else 1)
+        sys.exit(0 if res.get("status") in ("completed", "held", "unverified") else 1)
 
     if args.cmd == "resume":
         res = resume_pipeline(workspace_dir=args.cwd, run_id=args.run_id)
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        sys.exit(0 if res.get("status") in ("completed", "held") else 1)
+        sys.exit(0 if res.get("status") in ("completed", "held", "unverified") else 1)
 
     if args.cmd == "clean":
         res = clean_runs(args.cwd, older_than_days=_parse_duration_days(args.older_than), keep=args.keep)
@@ -2302,7 +2490,9 @@ def main() -> None:
         return
 
     if args.cmd == "queue":
-        res = run_queue(args.queue_file, args.cwd, local_only=args.local_only, no_pr=args.no_pr)
+        eff_local_only = True if args.local_only else (not args.enable_codex)
+        eff_no_pr = True if args.no_pr else (not args.enable_pr)
+        res = run_queue(args.queue_file, args.cwd, local_only=eff_local_only, no_pr=eff_no_pr)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return
 

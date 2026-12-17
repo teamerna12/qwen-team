@@ -135,9 +135,11 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "task": {"type": "string", "description": "Feature or bug-fix task specification"},
                 "workspace_dir": {"type": "string", "description": "Absolute path to target git repository"},
-                "local_only": {"type": "boolean", "default": False, "description": "Disable Codex CLI cloud escalation"},
-                "start_codex": {"type": "boolean", "default": False, "description": "Skip local coding and escalate directly to Codex CLI"},
-                "no_pr": {"type": "boolean", "default": False, "description": "Skip git push and gh pr create --draft"},
+                "local_only": {"type": "boolean", "default": True, "description": "Keep execution local-only (default: true; set false or enable_codex=true to allow Cloud Codex)"},
+                "enable_codex": {"type": "boolean", "default": False, "description": "Opt in to Cloud Codex escalation (disabled by default)"},
+                "start_codex": {"type": "boolean", "default": False, "description": "Skip local coding and escalate directly to Codex CLI (requires enable_codex=true)"},
+                "no_pr": {"type": "boolean", "default": True, "description": "Skip git push and gh pr create --draft (default: true; set false or enable_pr=true to push/create Draft PR)"},
+                "enable_pr": {"type": "boolean", "default": False, "description": "Opt in to git push and GitHub Draft PR creation (disabled by default)"},
                 "use_worktree": {"type": "boolean", "default": True, "description": "Run in isolated git worktree"},
                 "base_ref": {"type": "string", "description": "Optional base git ref (default: origin/<default> or HEAD)"},
                 "max_minutes": {"type": "integer", "default": 45},
@@ -234,12 +236,21 @@ def _handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "qwen_team_run":
             import qwen_team  # noqa: E402
 
+            if "enable_codex" in args and args["enable_codex"] is not None:
+                local_only = not bool(args["enable_codex"])
+            else:
+                local_only = _opt_bool(args, "local_only", True)
+            if "enable_pr" in args and args["enable_pr"] is not None:
+                no_pr = not bool(args["enable_pr"])
+            else:
+                no_pr = _opt_bool(args, "no_pr", True)
+
             res = qwen_team.run_pipeline(
                 task=args["task"],
                 workspace_dir=args["workspace_dir"],
-                local_only=_opt_bool(args, "local_only", False),
+                local_only=local_only,
                 start_codex=_opt_bool(args, "start_codex", False),
-                no_pr=_opt_bool(args, "no_pr", False),
+                no_pr=no_pr,
                 use_worktree=_opt_bool(args, "use_worktree", True),
                 base_ref=args.get("base_ref"),
                 max_minutes=_opt_int(args, "max_minutes", 45),

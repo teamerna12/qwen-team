@@ -1,5 +1,10 @@
 {
   "version": 2,
+  "sandbox": {
+    "isolate_env": true,
+    "runner": "env",
+    "docker_image": ""
+  },
   "escalation_policy": {
     "max_code_attempts_per_plan": 2,
     "max_replan": 1,

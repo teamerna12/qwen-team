@@ -115,10 +115,11 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
     </div>
     <div class="row">
-      <label style="margin:0"><input type="checkbox" id="noPrChk" style="width:auto" /> --no-pr</label>
-      <label style="margin:0"><input type="checkbox" id="localOnlyChk" style="width:auto" /> --local-only</label>
+      <label style="margin:0"><input type="checkbox" id="enableCodexChk" style="width:auto" /> Enable Cloud Codex</label>
+      <label style="margin:0"><input type="checkbox" id="enablePrChk" style="width:auto" /> Enable GitHub push / Draft PR</label>
       <button onclick="launchRun()">Start Pipeline</button>
     </div>
+    <div style="margin-top:4px;font-size:11px;color:var(--muted)">Default: Local-only + No PR (opt in above to allow Cloud Codex or GitHub push/Draft PR).</div>
     <div id="launchMsg" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>
   </section>
 
@@ -198,9 +199,19 @@ async function pollStatus() {
 
         const tdSt = document.createElement('td');
         const pill = document.createElement('span');
-        pill.className = 'pill ' + (r.status === 'completed' ? 'ok' : ((r.status === 'held' || r.status === 'paused') ? 'warn' : ''));
+        const st = (r.status || '').toLowerCase();
+        const stClass = st === 'completed' ? 'ok' : (st === 'failed' ? 'err' : ((st === 'held' || st === 'paused' || st === 'stopped' || st === 'unverified') ? 'warn' : ''));
+        pill.className = 'pill ' + stClass;
         pill.textContent = r.status || '';
         tdSt.appendChild(pill);
+        if (r.error) {
+          const errDiv = document.createElement('div');
+          errDiv.style.fontSize = '11px';
+          errDiv.style.marginTop = '4px';
+          errDiv.style.color = st === 'failed' ? 'var(--err)' : 'var(--muted)';
+          errDiv.textContent = r.error;
+          tdSt.appendChild(errDiv);
+        }
         tr.appendChild(tdSt);
 
         const tdStage = document.createElement('td');
@@ -246,24 +257,35 @@ async function setStop(active) {
 }
 async function runDoctor() {
   const cwd = document.getElementById('cwdInput').value.trim();
+  const enable_codex = document.getElementById('enableCodexChk').checked;
+  const enable_pr = document.getElementById('enablePrChk').checked;
   const out = document.getElementById('doctorOut');
   out.style.display = 'block';
   out.textContent = 'Running doctor...';
   try {
-    const res = await api('POST', '/api/doctor', { cwd });
+    const res = await api('POST', '/api/doctor', { cwd, enable_codex, enable_pr, local_only: !enable_codex, no_pr: !enable_pr });
     out.textContent = JSON.stringify(res, null, 2);
   } catch (e) { out.textContent = 'Error: ' + e.message; }
 }
 async function launchRun() {
   const cwd = document.getElementById('cwdInput').value.trim();
   const task = document.getElementById('taskInput').value.trim();
-  const no_pr = document.getElementById('noPrChk').checked;
-  const local_only = document.getElementById('localOnlyChk').checked;
+  const enable_codex = document.getElementById('enableCodexChk').checked;
+  const enable_pr = document.getElementById('enablePrChk').checked;
   const codex_model = document.getElementById('codexModelInput').value.trim();
   const codex_reasoning_effort = document.getElementById('codexEffortSelect').value.trim();
   const msg = document.getElementById('launchMsg');
   try {
-    const res = await api('POST', '/api/runs', { cwd, task, no_pr, local_only, codex_model, codex_reasoning_effort });
+    const res = await api('POST', '/api/runs', {
+      cwd,
+      task,
+      enable_codex,
+      enable_pr,
+      local_only: !enable_codex,
+      no_pr: !enable_pr,
+      codex_model,
+      codex_reasoning_effort,
+    });
     msg.textContent = 'Started run ' + res.run_id + ' (PID ' + res.pid + ')';
     pollStatus();
   } catch (e) { msg.textContent = 'Error: ' + e.message; }
@@ -416,6 +438,85 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
 
         return True, body
 
+    def _resolve_opt_in_flags(self, body: dict[str, Any]) -> tuple[bool, bool]:
+        """Resolve (local_only, no_pr) with safe defaults: Local-only=True, No-PR=True."""
+        if "enable_codex" in body:
+            enable_codex = bool(body.get("enable_codex"))
+        elif "local_only" in body:
+            enable_codex = not bool(body.get("local_only"))
+        else:
+            enable_codex = False
+
+        if "enable_pr" in body:
+            enable_pr = bool(body.get("enable_pr"))
+        elif "no_pr" in body:
+            enable_pr = not bool(body.get("no_pr"))
+        else:
+            enable_pr = False
+
+        return (not enable_codex), (not enable_pr)
+
+    def _watch_launched_run(
+        self,
+        proc: subprocess.Popen[Any],
+        run_id: str,
+        cwd: str,
+        task: str,
+        recent_path: Path,
+    ) -> None:
+        """Record a Failed entry with reason in Recent Runs if the launched process exits non-zero (e.g. preflight failure)."""
+        try:
+            out_bytes, err_bytes = proc.communicate()
+        except Exception as exc:
+            out_bytes, err_bytes = b"", str(exc).encode("utf-8", errors="replace")
+        rc = proc.returncode if proc.returncode is not None else -1
+        if rc == 0:
+            return
+
+        # Extract structured error from stdout JSON or stderr text
+        err_msg = ""
+        out_text = (out_bytes or b"").decode("utf-8", errors="replace").strip()
+        err_text = (err_bytes or b"").decode("utf-8", errors="replace").strip()
+        if out_text:
+            try:
+                parsed = json.loads(out_text)
+                if isinstance(parsed, dict) and parsed.get("error"):
+                    err_msg = str(parsed["error"])
+            except Exception:
+                pass
+        if not err_msg:
+            err_msg = (err_text or out_text or f"Process exited with code {rc}").splitlines()[-1][:400]
+
+        # Check if recent_path already has a terminal entry with an error for this run_id
+        already_recorded = False
+        if recent_path.exists():
+            try:
+                items = json.loads(recent_path.read_text(encoding="utf-8"))
+                if isinstance(items, list):
+                    for item in items:
+                        if item.get("run_id") == run_id and item.get("status") == "failed" and item.get("error"):
+                            already_recorded = True
+                            break
+            except Exception:
+                pass
+        if not already_recorded:
+            qwen_team._update_recent_runs(
+                {
+                    "run_id": run_id,
+                    "repo_dir": str(Path(cwd).resolve()) if cwd else "",
+                    "workspace_dir": str(Path(cwd).resolve()) if cwd else "",
+                    "branch": "",
+                    "status": "failed",
+                    "stage": "preflight",
+                    "task": task[:160],
+                    "pr_url": None,
+                    "verification_status": "",
+                    "error": err_msg,
+                    "updated_at": qwen_team._utc_now(),
+                },
+                recent_path=recent_path,
+            )
+
     def _is_busy(self) -> bool:
         if self.server.active_proc is not None and self.server.active_proc.poll() is None:
             return True
@@ -526,13 +627,14 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             if not cwd:
                 self._send_json(400, {"error": "Missing cwd"})
                 return
+            local_only, no_pr = self._resolve_opt_in_flags(body)
             res = qwen_team.run_doctor(
                 cwd,
-                check_remote=not bool(body.get("no_pr", False)),
+                check_remote=not no_pr,
                 read_only_lock=True,
                 base_url=self.server.base_url,
-                local_only=bool(body.get("local_only", False)),
-                no_pr=bool(body.get("no_pr", False)),
+                local_only=local_only,
+                no_pr=no_pr,
                 lock_path=self.server.lock_path,
             )
             self._send_json(200, res)
@@ -543,6 +645,10 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             task = str(body.get("task") or "").strip()
             if not cwd or not task:
                 self._send_json(400, {"error": "Both cwd and task are required"})
+                return
+            local_only, no_pr = self._resolve_opt_in_flags(body)
+            if body.get("start_codex") and local_only:
+                self._send_json(400, {"error": "start_codex requires enable_codex=true (local_only=false)"})
                 return
             try:
                 codex_model = qwen_team.validate_codex_model(body.get("codex_model"))
@@ -557,9 +663,13 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 py = qwen_team.resolve_python_exe()
                 rid = time.strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
                 cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "run", "--run-id", rid, "-p", task, "--cwd", cwd]
-                if body.get("local_only"):
+                if not local_only:
+                    cmd.append("--enable-codex")
+                else:
                     cmd.append("--local-only")
-                if body.get("no_pr"):
+                if not no_pr:
+                    cmd.append("--enable-pr")
+                else:
                     cmd.append("--no-pr")
                 if body.get("start_codex"):
                     cmd.append("--start-codex")
@@ -569,9 +679,39 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     cmd += ["--codex-model", codex_model]
                 if codex_effort:
                     cmd += ["--codex-reasoning", codex_effort]
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                qwen_team._update_recent_runs(
+                    {
+                        "run_id": rid,
+                        "repo_dir": str(Path(cwd).resolve()),
+                        "workspace_dir": str(Path(cwd).resolve()),
+                        "branch": "",
+                        "status": "starting",
+                        "stage": "preflight",
+                        "task": task[:160],
+                        "pr_url": None,
+                        "verification_status": "",
+                        "error": "",
+                        "updated_at": qwen_team._utc_now(),
+                    },
+                    recent_path=self.server.recent_runs_path,
+                )
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
                 self.server.active_proc = proc
-                self._send_json(202, {"run_id": rid, "pid": proc.pid, "status": "launched"})
+                threading.Thread(
+                    target=self._watch_launched_run,
+                    args=(proc, rid, cwd, task, self.server.recent_runs_path),
+                    daemon=True,
+                ).start()
+                self._send_json(
+                    202,
+                    {
+                        "run_id": rid,
+                        "pid": proc.pid,
+                        "status": "launched",
+                        "local_only": local_only,
+                        "no_pr": no_pr,
+                    },
+                )
             return
 
         if parsed.path.startswith("/api/runs/") and parsed.path.endswith("/resume"):
@@ -607,10 +747,15 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     self._send_json(409, {"error": "GPU or pipeline is currently busy"})
                     return
                 py = qwen_team.resolve_python_exe()
+                local_only, no_pr = self._resolve_opt_in_flags(body)
                 cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "queue", queue_file, "--cwd", cwd]
-                if body.get("local_only"):
+                if not local_only:
+                    cmd.append("--enable-codex")
+                else:
                     cmd.append("--local-only")
-                if body.get("no_pr"):
+                if not no_pr:
+                    cmd.append("--enable-pr")
+                else:
                     cmd.append("--no-pr")
                 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
                 self.server.active_proc = proc

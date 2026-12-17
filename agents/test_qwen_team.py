@@ -139,6 +139,8 @@ class TestQwenTeamPipeline(unittest.TestCase):
             res = qwen_team.run_pipeline(
                 task="Add sub function",
                 workspace_dir=repo,
+                local_only=False,
+                no_pr=False,
                 skip_doctor=True,
                 lock_path=self.lock_path,
                 stop_latch_path=self.stop_path,
@@ -337,6 +339,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             res = qwen_team.run_pipeline(
                 task="Complex task",
                 workspace_dir=repo,
+                local_only=False,
                 no_pr=True,
                 skip_doctor=True,
                 lock_path=self.lock_path,
@@ -346,7 +349,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
                 codex_reasoning_effort="high",
             )
 
-        self.assertEqual(res["status"], "held")
+        self.assertEqual(res["status"], "unverified")
         self.assertEqual(len(codex_cmds), 1)
         self.assertEqual(coder_calls["n"], 1)  # Never looped back to local Coder after Codex!
         cmd = codex_cmds[0]
@@ -361,7 +364,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
 
     def test_reviewer_revise_cap_routes_to_hold(self) -> None:
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
-        plan1 = {"summary": "P", "subtasks": ["S"], "allowed_files": ["src/app.py"], "validation_command": "", "estimated_context_tokens": 1000}
+        plan1 = {"summary": "P", "subtasks": ["S"], "allowed_files": ["src/app.py"], "validation_command": "pytest", "estimated_context_tokens": 1000}
         revise = {"decision": "REVISE", "summary": "Fix style", "issues": ["style"]}
         ask_responses = iter(
             [{"content": json.dumps(plan1)}, {"content": json.dumps(revise)}, {"content": json.dumps(revise)}]
@@ -401,7 +404,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
 
     def test_tester_27b_fallback_to_qwen4(self) -> None:
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
-        plan1 = {"summary": "P", "subtasks": ["S"], "allowed_files": ["src/app.py"], "validation_command": "", "estimated_context_tokens": 1000}
+        plan1 = {"summary": "P", "subtasks": ["S"], "allowed_files": ["src/app.py"], "validation_command": "pytest", "estimated_context_tokens": 1000}
         approve = {"decision": "APPROVE", "summary": "OK", "issues": [], "pr_title": "ok", "pr_body": "ok"}
         ask_responses = iter([{"content": json.dumps(plan1)}, {"content": json.dumps(approve)}])
         tester_models: list[str] = []
@@ -530,7 +533,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             policy=qwen_team.load_policy(),
             no_pr=True,
             stop_latch_path=self.stop_path,
-            state={"status": "running", "stage": "publish"},
+            state={"status": "running", "stage": "publish", "verification_status": "verified"},
         )
         with mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path):
             res = qwen_team.stage_publish_pr(ctx)
@@ -542,6 +545,151 @@ class TestQwenTeamPipeline(unittest.TestCase):
         (ws / ".qwen-team" / "runs" / "x" / "state.json").write_text("{}", encoding="utf-8")
         porcelain_paths = [p for _, p in qwen_team._list_porcelain_files(ws)]
         self.assertFalse(any(p.startswith(".qwen-team") for p in porcelain_paths))
+
+    def test_missing_validation_command_marks_unverified_local_and_post_codex(self) -> None:
+        # 1. Local path without validation_command -> Unverified, never publishes
+        repo, _ = _init_temp_git_repo(self.tmp / "local_unv", with_origin=False)
+        plan_no_val = {
+            "summary": "Edit without tests",
+            "subtasks": ["Edit src/app.py"],
+            "allowed_files": ["src/app.py"],
+            "validation_command": "",
+            "estimated_context_tokens": 1000,
+        }
+        with (
+            mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
+            mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
+            mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+            mock.patch.object(qwen_agent, "ask_qwen", return_value={"content": json.dumps(plan_no_val)}),
+            mock.patch.object(
+                qwen_agent,
+                "run_coding_task",
+                return_value={"model": "Qwen4-35B-A3B", "summary": "done", "files_changed": [], "validation": None, "hit_max_iterations": False},
+            ),
+            mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock,
+        ):
+            res = qwen_team.run_pipeline(
+                task="No validation local",
+                workspace_dir=repo,
+                skip_doctor=True,
+                lock_path=self.lock_path,
+                stop_latch_path=self.stop_path,
+                run_id="unvlocal01",
+            )
+        self.assertEqual(res["status"], "unverified")
+        self.assertEqual(res["verification_status"], "unverified")
+        pub_mock.assert_not_called()
+
+        # 2. Post-Codex path without validation_command even with APPROVE -> Unverified, never publishes
+        repo2, _ = _init_temp_git_repo(self.tmp / "codex_unv", with_origin=False)
+        approve = {"decision": "APPROVE", "summary": "Looks ok", "issues": [], "pr_title": "ok", "pr_body": "ok"}
+        ask_iter = iter([{"content": json.dumps(plan_no_val)}, {"content": json.dumps(approve)}])
+        real_run_tree = qwen_agent._run_process_tree
+
+        def fake_run_tree(cmd: Any, **kwargs: Any) -> dict[str, Any]:
+            if isinstance(cmd, list) and cmd and "codex" in str(cmd[0]).lower():
+                return {"exit_code": 0, "stdout": "codex ok", "stderr": "", "timed_out": False}
+            return real_run_tree(cmd, **kwargs)
+
+        with (
+            mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
+            mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
+            mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+            mock.patch.object(qwen_agent, "ask_qwen", side_effect=lambda **kw: next(ask_iter)),
+            mock.patch.object(
+                qwen_agent,
+                "run_coding_task",
+                return_value={"model": "Qwen4-35B-A3B", "summary": "ok", "files_changed": [], "hit_max_iterations": False},
+            ),
+            mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
+            mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
+            mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock2,
+        ):
+            res2 = qwen_team.run_pipeline(
+                task="No validation codex",
+                workspace_dir=repo2,
+                local_only=False,
+                start_codex=True,
+                no_pr=False,
+                skip_doctor=True,
+                lock_path=self.lock_path,
+                stop_latch_path=self.stop_path,
+                run_id="unvcodex01",
+            )
+        self.assertEqual(res2["status"], "unverified")
+        self.assertEqual(res2["verification_status"], "unverified")
+        pub_mock2.assert_not_called()
+
+    def test_default_is_local_only_and_no_pr_and_preflight_failure_recorded(self) -> None:
+        repo, _ = _init_temp_git_repo(self.tmp / "defaults_repo", with_origin=True)
+        # 1. Default run_pipeline uses local_only=True and no_pr=True (no gh push/PR, no Codex even on huge context)
+        plan_json = json.dumps(
+            {
+                "summary": "Small edit",
+                "subtasks": ["Edit src/app.py"],
+                "allowed_files": ["src/app.py"],
+                "validation_command": "pytest",
+                "estimated_context_tokens": 999999,
+            }
+        )
+        review_json = json.dumps({"decision": "APPROVE", "summary": "OK", "issues": [], "pr_title": "ok", "pr_body": "ok"})
+        ask_iter = iter([{"content": plan_json}, {"content": review_json}])
+        with (
+            mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
+            mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
+            mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+            mock.patch.object(qwen_agent, "ask_qwen", side_effect=lambda **kw: next(ask_iter)),
+            mock.patch.object(
+                qwen_agent,
+                "run_coding_task",
+                return_value={
+                    "model": "Qwen4-35B-A3B",
+                    "summary": "ok",
+                    "files_changed": [],
+                    "validation": {"passed": True, "exit_code": 0, "output": "OK"},
+                    "hit_max_iterations": False,
+                },
+            ),
+            mock.patch.object(qwen_team, "stage_codex_escalate") as codex_mock,
+            mock.patch.object(qwen_team, "resolve_gh_exe") as gh_mock,
+        ):
+            res = qwen_team.run_pipeline(
+                task="Default local-only no-pr",
+                workspace_dir=repo,
+                skip_doctor=True,
+                lock_path=self.lock_path,
+                stop_latch_path=self.stop_path,
+                run_id="defsafe01",
+            )
+        self.assertEqual(res["status"], "completed")
+        self.assertIsNone(res["pr_url"])
+        codex_mock.assert_not_called()
+        gh_mock.assert_not_called()
+
+        # 2. Preflight doctor failure records Failed run with reason in state.json & recent_runs
+        with (
+            mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
+            mock.patch.object(qwen_team, "run_doctor", return_value={"ok": False, "errors": ["VRAM too low"], "warnings": [], "checks": {}}),
+        ):
+            with self.assertRaises(RuntimeError) as exc_ctx:
+                qwen_team.run_pipeline(
+                    task="Preflight fail task",
+                    workspace_dir=repo,
+                    skip_doctor=False,
+                    lock_path=self.lock_path,
+                    stop_latch_path=self.stop_path,
+                    run_id="prefail01",
+                )
+        self.assertIn("VRAM too low", str(exc_ctx.exception))
+        recent = json.loads(self.recent_path.read_text(encoding="utf-8"))
+        failed_entries = [r for r in recent if r.get("run_id") == "prefail01"]
+        self.assertEqual(len(failed_entries), 1)
+        self.assertEqual(failed_entries[0]["status"], "failed")
+        self.assertEqual(failed_entries[0]["stage"], "preflight")
+        self.assertIn("VRAM too low", failed_entries[0]["error"])
+        state = json.loads((repo / ".qwen-team" / "runs" / "prefail01" / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("VRAM too low", state["error"])
 
 
 class TestModelRoutingAndLlamaSwap(unittest.TestCase):
@@ -742,6 +890,42 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
         self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
 
+    def test_sandboxed_process_strips_host_credentials_and_isolates_home(self) -> None:
+        fake_host_env = {
+            "GITHUB_TOKEN": "ghp_secret_should_not_leak_1234567890",
+            "OPENAI_API_KEY": "sk-proj-secret_should_not_leak_1234567890",
+            "AWS_SECRET_ACCESS_KEY": "aws_secret_should_not_leak",
+        }
+        with mock.patch.dict(os.environ, fake_host_env, clear=False):
+            env, sroot = qwen_agent.build_sandboxed_env(extra_env={"CUSTOM_SAFE": "1", "GH_TOKEN": "nope"})
+            try:
+                self.assertNotIn("GITHUB_TOKEN", env)
+                self.assertNotIn("OPENAI_API_KEY", env)
+                self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+                self.assertNotIn("GH_TOKEN", env)
+                self.assertEqual(env.get("QWEN_SANDBOXED"), "1")
+                self.assertEqual(env.get("CUSTOM_SAFE"), "1")
+                self.assertEqual(env.get("GIT_CONFIG_NOSYSTEM"), "1")
+                self.assertEqual(env.get("GIT_TERMINAL_PROMPT"), "0")
+                self.assertNotEqual(env.get("HOME"), os.environ.get("HOME"))
+                self.assertNotEqual(env.get("USERPROFILE"), os.environ.get("USERPROFILE"))
+            finally:
+                if sroot is not None:
+                    shutil.rmtree(sroot, ignore_errors=True)
+
+            # Execute real python subprocess in sandbox mode and verify credentials are absent
+            probe = qwen_agent._run_process_tree(
+                [sys.executable, "-c", "import os, json; print(json.dumps({'gh': os.getenv('GITHUB_TOKEN'), 'oai': os.getenv('OPENAI_API_KEY'), 'sb': os.getenv('QWEN_SANDBOXED')}))"],
+                cwd=self.tmp,
+                timeout=15,
+                sandbox=True,
+            )
+            self.assertEqual(probe["exit_code"], 0, msg=probe["stderr"])
+            parsed = json.loads(probe["stdout"].strip())
+            self.assertIsNone(parsed["gh"])
+            self.assertIsNone(parsed["oai"])
+            self.assertEqual(parsed["sb"], "1")
+
 
 class TestWebUISecurity(unittest.TestCase):
     def setUp(self) -> None:
@@ -778,6 +962,9 @@ class TestWebUISecurity(unittest.TestCase):
             code, html = _no_proxy_request(f"{self.base}/")
             self.assertEqual(code, 200)
             self.assertIn(self.token, html)
+            self.assertIn('id="enableCodexChk"', html)
+            self.assertIn('id="enablePrChk"', html)
+            self.assertNotIn('id="localOnlyChk"', html)
 
             code, body = _no_proxy_request(f"{self.base}/api/status")
             self.assertEqual(code, 200)
@@ -857,6 +1044,54 @@ class TestWebUISecurity(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertFalse(self.stop_path.exists())
+
+    def test_ui_launch_defaults_local_only_no_pr_and_records_preflight_failure(self) -> None:
+        launched_cmds: list[list[str]] = []
+
+        class FakeFailingProc:
+            def __init__(self, cmd: list[str]) -> None:
+                self.pid = 42424
+                self.returncode = 1
+                launched_cmds.append(cmd)
+
+            def poll(self) -> int:
+                return 1
+
+            def communicate(self) -> tuple[bytes, bytes]:
+                payload = json.dumps({"status": "failed", "error": "Preflight doctor failed: Workspace is not a git repository"})
+                return payload.encode("utf-8"), b""
+
+        with mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: FakeFailingProc(cmd)):
+            code, body = _no_proxy_request(
+                f"{self.base}/api/runs",
+                method="POST",
+                headers={"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base},
+                body={"cwd": str(self.tmp), "task": "test preflight fail"},
+            )
+        self.assertEqual(code, 202)
+        resp = json.loads(body)
+        self.assertTrue(resp["local_only"])
+        self.assertTrue(resp["no_pr"])
+        self.assertEqual(len(launched_cmds), 1)
+        self.assertIn("--local-only", launched_cmds[0])
+        self.assertIn("--no-pr", launched_cmds[0])
+        self.assertNotIn("--enable-codex", launched_cmds[0])
+        self.assertNotIn("--enable-pr", launched_cmds[0])
+
+        # Wait briefly for watcher thread to update recent_runs_path
+        import time as _time
+
+        for _ in range(20):
+            if self.recent_path.exists():
+                items = json.loads(self.recent_path.read_text(encoding="utf-8"))
+                if items and items[0].get("status") == "failed":
+                    break
+            _time.sleep(0.05)
+
+        items = json.loads(self.recent_path.read_text(encoding="utf-8"))
+        self.assertEqual(items[0]["run_id"], resp["run_id"])
+        self.assertEqual(items[0]["status"], "failed")
+        self.assertIn("not a git repository", items[0]["error"])
 
 
 if __name__ == "__main__":

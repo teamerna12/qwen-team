@@ -18,9 +18,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -798,14 +800,125 @@ def _parse_direct_argv(
     return tokens
 
 
+SANDBOX_ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_IDENTIFIER",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+        "NO_COLOR",
+        "CI",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "VIRTUAL_ENV",
+        "NODE_PATH",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+    }
+)
+
+SANDBOX_SENSITIVE_ENV_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|PWD|API_?KEY|AUTH|CREDENTIAL|COOKIE|SESSION|PRIVATE_?KEY|"
+    r"AWS_|AZURE_|GCP_|GOOGLE_|GITHUB_|GH_|OPENAI_|ANTHROPIC_|NPM_|PYPI_|SSH_|GPG_|DOCKER_)",
+    re.IGNORECASE,
+)
+
+
+def build_sandboxed_env(
+    extra_env: dict[str, str] | None = None,
+    sandbox_root: Path | None = None,
+) -> tuple[dict[str, str], Path | None]:
+    """Build a stripped, credential-free environment with isolated home/temp directories."""
+    created_root: Path | None = None
+    if sandbox_root is None:
+        created_root = Path(tempfile.mkdtemp(prefix="qwen_sandbox_"))
+        root = created_root
+    else:
+        root = Path(sandbox_root)
+        root.mkdir(parents=True, exist_ok=True)
+
+    home_dir = root / "home"
+    tmp_dir = root / "tmp"
+    appdata_dir = root / "appdata"
+    localappdata_dir = root / "localappdata"
+    for d in (home_dir, tmp_dir, appdata_dir, localappdata_dir, home_dir / ".config", home_dir / ".cache"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    empty_gitconfig = home_dir / ".gitconfig"
+    if not empty_gitconfig.exists():
+        empty_gitconfig.write_text("[core]\n\tautocrlf = false\n", encoding="utf-8")
+    empty_npmrc = home_dir / ".npmrc"
+    if not empty_npmrc.exists():
+        empty_npmrc.write_text("", encoding="utf-8")
+
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k.upper() in SANDBOX_ALLOWED_ENV_KEYS and not SANDBOX_SENSITIVE_ENV_RE.search(k):
+            env[k] = v
+
+    # Isolate user profile, temp dirs, and credential/config lookups away from the host
+    env["HOME"] = str(home_dir)
+    env["USERPROFILE"] = str(home_dir)
+    if os.name == "nt" and home_dir.drive:
+        env["HOMEDRIVE"] = home_dir.drive
+        env["HOMEPATH"] = str(home_dir)[len(home_dir.drive) :]
+    env["APPDATA"] = str(appdata_dir)
+    env["LOCALAPPDATA"] = str(localappdata_dir)
+    env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
+    env["XDG_DATA_HOME"] = str(home_dir / ".local" / "share")
+    env["XDG_CACHE_HOME"] = str(home_dir / ".cache")
+    env["TEMP"] = str(tmp_dir)
+    env["TMP"] = str(tmp_dir)
+    env["TMPDIR"] = str(tmp_dir)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = str(empty_gitconfig)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["NPM_CONFIG_USERCONFIG"] = str(empty_npmrc)
+    env["QWEN_SANDBOXED"] = "1"
+
+    if extra_env:
+        for k, v in extra_env.items():
+            if not SANDBOX_SENSITIVE_ENV_RE.search(k):
+                env[k] = v
+
+    return env, created_root
+
+
 def _run_process_tree(
     cmd: str | list[str],
     cwd: str | Path,
     timeout: int = 120,
     env: dict[str, str] | None = None,
     stdin_text: str | None = None,
+    sandbox: bool = False,
+    sandbox_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute a subprocess with Windows process-tree kill on timeout so orphaned children cannot hang pipes."""
+    """Execute a subprocess with Windows process-tree kill on timeout so orphaned children cannot hang pipes.
+
+    When sandbox=True, strips host credentials/tokens from the environment, isolates HOME/USERPROFILE/TEMP,
+    and optionally wraps execution in an isolated Docker container when configured in sandbox_config.
+    """
     if isinstance(cmd, str):
         stripped = cmd.lstrip()
         if stripped.startswith('"'):
@@ -814,20 +927,52 @@ def _run_process_tree(
     else:
         argv = list(cmd)
 
-    run_env = os.environ.copy()
-    if env:
-        run_env.update(env)
+    sandbox_tmp_root: Path | None = None
+    cfg = sandbox_config or {}
+    if sandbox and cfg.get("isolate_env", True):
+        run_env, sandbox_tmp_root = build_sandboxed_env(extra_env=env)
+    else:
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
+
+    if sandbox and str(cfg.get("runner") or "").strip().lower() == "docker":
+        image = str(cfg.get("docker_image") or "").strip()
+        if not image:
+            if sandbox_tmp_root is not None:
+                shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
+            raise ValueError("sandbox.runner='docker' requires a non-empty sandbox.docker_image in policy.")
+        ws_mount = str(Path(cwd).resolve())
+        argv = [
+            "docker",
+            "run",
+            "--rm",
+            "--network=none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "-v",
+            f"{ws_mount}:/workspace",
+            "-w",
+            "/workspace",
+            image,
+            *argv,
+        ]
 
     creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(cwd),
-        env=run_env,
-        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=creationflags,
-    )
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            env=run_env,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+        )
+    except Exception:
+        if sandbox_tmp_root is not None:
+            shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
+        raise
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
@@ -897,6 +1042,8 @@ def _run_process_tree(
 
     t_out.join(timeout=5)
     t_err.join(timeout=5)
+    if sandbox_tmp_root is not None:
+        shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
 
     stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
     stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
@@ -1037,6 +1184,7 @@ class WorkspaceToolbox:
         extra_env: dict[str, str] | None = None,
         audit_hook: Callable[[dict[str, Any]], None] | None = None,
         command_timeout: int = 120,
+        sandbox_config: dict[str, Any] | None = None,
     ):
         self.workspace = workspace.resolve()
         self.allowed_files = allowed_files
@@ -1047,6 +1195,7 @@ class WorkspaceToolbox:
         self.extra_env = extra_env
         self.audit_hook = audit_hook
         self.command_timeout = command_timeout
+        self.sandbox_config = sandbox_config
         self.files_changed: list[str] = []
 
     def _audit(self, event: dict[str, Any]) -> None:
@@ -1199,7 +1348,14 @@ class WorkspaceToolbox:
                     if self.shell_allowlist is not None
                     else cmd
                 )
-                res = _run_process_tree(exec_target, cwd=self.workspace, timeout=self.command_timeout, env=self.extra_env)
+                res = _run_process_tree(
+                    exec_target,
+                    cwd=self.workspace,
+                    timeout=self.command_timeout,
+                    env=self.extra_env,
+                    sandbox=True,
+                    sandbox_config=self.sandbox_config,
+                )
                 self._audit(
                     {
                         "tool": "RunCommand",
@@ -1356,6 +1512,7 @@ def run_coding_task(
     audit_hook: Callable[[dict[str, Any]], None] | None = None,
     max_tokens: int = 4096,
     command_timeout: int = 120,
+    sandbox_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir '{workspace_dir}' is blocked by security policy.")
@@ -1381,6 +1538,7 @@ def run_coding_task(
         extra_env=extra_env,
         audit_hook=audit_hook,
         command_timeout=command_timeout,
+        sandbox_config=sandbox_config,
     )
 
     prompt_parts = [f"Workspace: {ws}", f"Task:\n{task}"]
@@ -1519,6 +1677,8 @@ def run_coding_task(
                 cwd=ws,
                 timeout=command_timeout,
                 env=extra_env,
+                sandbox=True,
+                sandbox_config=sandbox_config,
             )
             if audit_hook:
                 try:
