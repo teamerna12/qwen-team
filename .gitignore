@@ -1,0 +1,37 @@
+# Binaries, models, and downloads
+bin/
+models/
+downloads/
+*.gguf
+*.ggml
+*.dll
+*.exe
+*.zip
+*.7z
+*.aria2
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Runtime state, locks, logs, and scratch outputs
+.gpu.lock
+.qwen-team/
+.qwen-team-recent.json
+STOP
+*.log
+*.tmp
+*.diff
+
+# Secrets & credentials
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+gateway.key
+auth.json
+token.json

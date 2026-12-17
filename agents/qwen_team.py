@@ -1,0 +1,2096 @@
+#!/usr/bin/env python3
+"""
+qwen_team.py - Hardened single-GPU multi-agent coding pipeline for C:\Qwen.
+
+Pipeline (Option B - Hardened v2):
+  0. Preflight Doctor + Atomic GPU Lock + Clean Worktree
+  1. Planner (Read-Only Tools, Qwen4-35B-A3B -> plan.json)
+  2. Coder (Scoped to allowed_files, Qwen3.8-Flash-Next)
+  3. Tester (Scoped to test globs, Qwen3.8-27B with Qwen4 fallback)
+  1b. Triage & Replan Gate (Qwen4-35B-A3B, max_replan=1, structural diff guard)
+  ESC. Codex CLI Escalation (codex-cli 0.174.0, max_codex_calls=1, one-way gate)
+  4 / 4b. Reviewer (Read-Only Tools, Qwen4-35B-A3B, max_review_revisions=1)
+  5a / 5b. Secret Scan + Blast Radius Guard + Protected-Branch Check + Draft PR
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qwen_agent  # noqa: E402
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+POLICY_PATH = ROOT_DIR / "qwen-team-policy.json"
+GPU_LOCK_PATH = ROOT_DIR / ".gpu.lock"
+STOP_LATCH_PATH = ROOT_DIR / "STOP"
+RECENT_RUNS_PATH = ROOT_DIR / ".qwen-team-recent.json"
+
+DEFAULT_POLICY: dict[str, Any] = {
+    "version": 2,
+    "escalation_policy": {
+        "max_code_attempts_per_plan": 2,
+        "max_replan": 1,
+        "max_review_revisions": 1,
+        "max_codex_calls": 1,
+        "max_context_tokens": 48000,
+        "max_context_disk_bytes_for_model_override": 122880,
+        "max_minutes": 45,
+        "codex_timeout_seconds": 900,
+        "command_timeout_seconds": 120,
+        "prewarm_timeout_seconds": 300,
+    },
+    "blast_radius": {
+        "max_diff_lines": 2000,
+        "max_deleted_files": 5,
+    },
+    "protected_branches": ["main", "master", "develop", "release/*"],
+    "test_file_globs": ["**/test_*", "**/*_test.*", "**/*.test.*", "**/*.spec.*", "**/tests/**"],
+    "shell_allowlist": [
+        "pytest",
+        "python -m pytest",
+        "python -m unittest",
+        "python -m py_compile",
+        "py -m pytest",
+        "py -m unittest",
+        "pip list",
+        "pip show",
+        "node --check",
+        "npm test",
+        "npm run test",
+        "npm run lint",
+        "npm run build",
+        "npx vitest",
+        "npx jest",
+        "npx tsc",
+        "npx eslint",
+        "git status",
+        "git diff",
+        "git log",
+        "git show",
+        "go test",
+        "cargo test",
+        "cargo check",
+        "dotnet test",
+        "dotnet build",
+        "ruff",
+        "mypy",
+    ],
+    "shell_blocklist_regexes": [],
+    "secret_filename_regexes": [
+        r"(^|[\\/])\.env($|\.)",
+        r"\.(pem|key|pfx|p12|kdbx|jks)$",
+        r"(^|[\\/])id_(rsa|ed25519|ecdsa)",
+        r"(^|[\\/])(\.npmrc|\.pypirc|\.netrc|\.git-credentials|gateway\.key|auth\.json|token\.json)$",
+        r"(^|[\\/])\.git([\\/]|$)",
+    ],
+    "secret_content_regexes": [
+        r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}",
+        r"gh[pousr]_[A-Za-z0-9]{30,}",
+        r"github_pat_[A-Za-z0-9_]{30,}",
+        r"glpat-[A-Za-z0-9_-]{20,}",
+        r"hf_[A-Za-z0-9]{25,}",
+        r"AIza[0-9A-Za-z_-]{35}",
+        r"AKIA[0-9A-Z]{16}",
+        r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+        r"(?i)(?:AccountKey|SharedAccessSignature|password|pwd|api[_-]?key|client[_-]?secret)\s*[:=]\s*['\"]?[^\s'\";]{8,}",
+        r"://[^/\s:@]+:[^/\s@]+@",
+    ],
+}
+
+TEST_CHEAT_PATTERNS = (
+    re.compile(r"@pytest\.mark\.skip\b"),
+    re.compile(r"\bpytest\.skip\s*\("),
+    re.compile(r"\bunittest\.skip(?:If|Unless)?\b"),
+    re.compile(r"\btest\.skip\s*\("),
+    re.compile(r"\bit\.skip\s*\("),
+    re.compile(r"\bdescribe\.skip\s*\("),
+    re.compile(r"\bxit\s*\("),
+    re.compile(r"\bxdescribe\s*\("),
+)
+ASSERTION_RE = re.compile(r"\b(assert|assertEqual|assertTrue|assertFalse|assertRaises|expect\s*\()")
+
+
+class StagePauseError(RuntimeError):
+    """Raised when a stage must pause cleanly and checkpoint state for resume."""
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_python_exe() -> str:
+    """Resolve non-WindowsApps Python executable in documented priority order."""
+    candidates: list[str] = []
+    env_py = os.getenv("QWEN_PYTHON")
+    if env_py:
+        candidates.append(env_py)
+    candidates.append(r"C:\actions-runner\python\python.exe")
+    user_profile = os.getenv("USERPROFILE") or str(Path.home())
+    candidates.append(str(Path(user_profile) / ".local" / "bin" / "python3.14.exe"))
+    which_py = shutil.which("python")
+    if which_py:
+        candidates.append(which_py)
+    if sys.executable:
+        candidates.append(sys.executable)
+
+    for c in candidates:
+        if not c:
+            continue
+        if "windowsapps" in c.lower():
+            continue
+        if Path(c).exists():
+            return str(Path(c))
+    raise RuntimeError("No usable non-WindowsApps Python executable found.")
+
+
+def resolve_gh_exe() -> str | None:
+    found = shutil.which("gh")
+    if found:
+        return found
+    fallback = Path(r"C:\Users\Public\PLIM\tools\gh\bin\gh.exe")
+    if fallback.exists():
+        return str(fallback)
+    return None
+
+
+def resolve_codex_cmd() -> str | None:
+    appdata = os.getenv("APPDATA")
+    if appdata:
+        p = Path(appdata) / "npm" / "codex.cmd"
+        if p.exists():
+            return str(p)
+    for name in ("codex.cmd", "codex"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    last_err: Exception | None = None
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(min(0.25, 0.03 * (2**attempt)))
+    try:
+        tmp.unlink(missing_ok=True)
+    except Exception:
+        pass
+    if last_err:
+        raise last_err
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def load_policy(policy_path: Path = POLICY_PATH) -> dict[str, Any]:
+    merged = json.loads(json.dumps(DEFAULT_POLICY))
+    if policy_path.exists():
+        try:
+            loaded = json.loads(policy_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                        merged[k].update(v)
+                    else:
+                        merged[k] = v
+        except Exception:
+            pass
+    return merged
+
+
+class GpuLock:
+    """Exclusive atomic GPU lock backed by O_CREAT | O_EXCL + Win32 process creation timestamp."""
+
+    def __init__(self, run_id: str, holder: str = "qwen-team", lock_path: Path = GPU_LOCK_PATH):
+        self.run_id = run_id
+        self.holder = holder
+        self.lock_path = lock_path
+        self._acquired = False
+        self._prev_owner_env: str | None = None
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        pid = os.getpid()
+        ctime = qwen_agent.get_process_create_time(pid)
+        payload = json.dumps(
+            {
+                "pid": pid,
+                "create_time": ctime,
+                "holder": self.holder,
+                "run_id": self.run_id,
+                "started_at": _utc_now(),
+            },
+            indent=2,
+        ).encode("utf-8")
+
+        for attempt in range(2):
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+                self._acquired = True
+                self._prev_owner_env = os.environ.get("QWEN_TEAM_OWNER_PID")
+                os.environ["QWEN_TEAM_OWNER_PID"] = str(pid)
+                return
+            except FileExistsError:
+                info = qwen_agent.inspect_gpu_lock(self.lock_path)
+                if info.get("stale") and attempt == 0:
+                    try:
+                        self.lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+                raise RuntimeError(
+                    f"GPU lock '{self.lock_path}' is held by active {info.get('holder') or 'process'} "
+                    f"(run_id={info.get('run_id')}, pid={info.get('pid')})."
+                )
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        try:
+            if self.lock_path.exists():
+                info = qwen_agent.inspect_gpu_lock(self.lock_path)
+                if info.get("pid") == os.getpid():
+                    self.lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self._prev_owner_env is None:
+            os.environ.pop("QWEN_TEAM_OWNER_PID", None)
+        else:
+            os.environ["QWEN_TEAM_OWNER_PID"] = self._prev_owner_env
+        self._acquired = False
+
+    def __enter__(self) -> "GpuLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def _query_gpu_compute_apps() -> list[dict[str, Any]]:
+    try:
+        r = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        apps: list[dict[str, Any]] = []
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 3:
+                    try:
+                        apps.append(
+                            {
+                                "pid": int(parts[0]),
+                                "process_name": parts[1],
+                                "used_mib": int(float(parts[2])),
+                            }
+                        )
+                    except ValueError:
+                        continue
+        return apps
+    except Exception:
+        return []
+
+
+def _tcp_port_open(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _detect_plim_contender() -> dict[str, Any]:
+    ollama_port = _tcp_port_open("127.0.0.1", 11434, timeout=0.8)
+    supervisor_running = False
+    try:
+        r = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "if (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'run_plim_gpu\\.ps1' -or $_.Name -eq 'ollama.exe' }) { 'ACTIVE' }",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        if r.returncode == 0 and "ACTIVE" in (r.stdout or ""):
+            supervisor_running = True
+    except Exception:
+        pass
+    return {
+        "active": bool(ollama_port or supervisor_running),
+        "ollama_port_11434": ollama_port,
+        "supervisor_detected": supervisor_running,
+    }
+
+
+def _compute_qwen_managed_vram(
+    apps: list[dict[str, Any]],
+    swap_running: bool,
+    server_running: bool,
+    used_mib: int = 0,
+    plim_active: bool = False,
+) -> int:
+    managed = 0
+    for app in apps:
+        pname = str(app.get("process_name") or "").lower()
+        if "llama-server" in pname or "llama-swap" in pname or r"c:\qwen\bin" in pname:
+            managed += int(app.get("used_mib") or 0)
+    if managed == 0 and not apps and (swap_running or server_running) and not plim_active and used_mib > 4000:
+        # Windows WDDM frequently returns empty compute-apps from nvidia-smi;
+        # when Qwen server is running on :8080 and PLIM is inactive, credit used VRAM minus ~1.5 GiB DWM overhead.
+        managed = max(0, used_mib - 1500)
+    return managed
+
+
+def run_doctor(
+    workspace_dir: str | Path,
+    check_remote: bool = True,
+    read_only_lock: bool = True,
+    base_url: str = qwen_agent.DEFAULT_BASE_URL,
+    local_only: bool = False,
+    no_pr: bool = False,
+    lock_path: Path = GPU_LOCK_PATH,
+) -> dict[str, Any]:
+    """Run preflight diagnostics. Never mutates .gpu.lock when read_only_lock=True."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    checks: dict[str, Any] = {}
+
+    if qwen_agent.is_unc_path(workspace_dir):
+        errors.append(f"UNC workspace path is blocked: {workspace_dir}")
+        return {"ok": False, "errors": errors, "warnings": warnings, "checks": checks}
+
+    ws = Path(workspace_dir).resolve()
+    if not ws.exists() or not ws.is_dir():
+        errors.append(f"Workspace directory does not exist: {ws}")
+
+    # 1. Runtime & GPU Warm-VRAM + PLIM Contender
+    vram = qwen_agent._query_gpu_vram()
+    apps = _query_gpu_compute_apps()
+    swap_models = qwen_agent.get_llama_swap_running_models(base_url, timeout=2)
+    swap_running = swap_models is not None
+    server_running = swap_running
+    if not swap_running:
+        try:
+            health = qwen_agent._http_json(f"{qwen_agent._server_root(base_url)}/health", timeout=2)
+            server_running = health.get("status") == "ok"
+        except Exception:
+            server_running = False
+
+    plim = _detect_plim_contender()
+    used_mib = int(vram.get("used_mib") or 0)
+    qwen_managed_vram = _compute_qwen_managed_vram(
+        apps,
+        swap_running,
+        server_running,
+        used_mib=used_mib,
+        plim_active=bool(plim.get("active")),
+    )
+    free_mib = int(vram.get("free_mib") or 0)
+    effective_free_mib = free_mib + qwen_managed_vram
+
+    checks["gpu"] = {
+        "vram": vram,
+        "compute_apps": apps,
+        "qwen_managed_vram_mib": qwen_managed_vram,
+        "effective_free_mib": effective_free_mib,
+        "plim": plim,
+    }
+    if vram and not vram.get("error"):
+        if effective_free_mib < 24500:
+            if plim.get("active"):
+                errors.append(
+                    f"Insufficient effective free VRAM ({effective_free_mib} MiB < 24500 MiB) while PLIM Ollama is active. "
+                    'Stop the PLIM Ollama supervisor cleanly (or run "C:\\Qwen\\switch_qwen.cmd vscode" followed by '
+                    '"C:\\Qwen\\stop-qwen.cmd --quiet") before starting llama-swap.'
+                )
+            else:
+                errors.append(f"Insufficient effective free VRAM ({effective_free_mib} MiB < 24500 MiB).")
+    else:
+        warnings.append("Unable to query GPU VRAM via nvidia-smi.")
+
+    # 2. Runtime binaries & scripts
+    llama_server_bin = ROOT_DIR / "bin" / "llama-server.exe"
+    llama_swap_bin = ROOT_DIR / "bin" / "llama-swap.exe"
+    checks["runtime"] = {
+        "base_url": base_url,
+        "llama_swap_running": swap_running,
+        "llama_swap_running_models": swap_models or [],
+        "server_running": server_running,
+        "llama_server_exists": llama_server_bin.exists(),
+        "llama_swap_exists": llama_swap_bin.exists(),
+    }
+    if not server_running and not llama_server_bin.exists():
+        errors.append(f"No Qwen server running on {base_url} and missing {llama_server_bin}.")
+
+    # 3. Model profiles
+    installed = {k: qwen_agent.is_profile_installed(k) for k in qwen_agent.MODEL_PROFILES}
+    checks["models"] = installed
+    if not installed.get("qwen4"):
+        errors.append("Required model profile 'qwen4' is missing or incomplete.")
+    if not installed.get("qwen3.8-flash-next"):
+        warnings.append("Model profile 'qwen3.8-flash-next' is missing or incomplete; Coder may require fallback.")
+    if not installed.get("qwen3.8-27b"):
+        warnings.append("Model profile 'qwen3.8-27b' is missing; Tester will auto-fallback to Qwen4-35B-A3B.")
+
+    # 4. Codex CLI & Proxy 8789
+    codex_path = resolve_codex_cmd()
+    proxy_ok = _tcp_port_open("127.0.0.1", 8789, timeout=1.0)
+    checks["codex"] = {"codex_cmd": codex_path, "proxy_8789_open": proxy_ok}
+    if not local_only:
+        if not codex_path:
+            warnings.append("codex.cmd not found; cloud Codex escalation will be unavailable.")
+        if not proxy_ok:
+            warnings.append("Local smart proxy 127.0.0.1:8789 is unreachable; cloud Codex escalation may fail.")
+
+    # 5. Git & gh auth
+    git_ok = False
+    has_origin = False
+    if ws.exists() and ws.is_dir():
+        gr = qwen_agent._run_process_tree(["git", "-C", str(ws), "rev-parse", "--is-inside-work-tree"], cwd=ws, timeout=10)
+        git_ok = gr["exit_code"] == 0 and gr["stdout"].strip().lower() == "true"
+        if git_ok:
+            rem = qwen_agent._run_process_tree(["git", "-C", str(ws), "remote"], cwd=ws, timeout=10)
+            has_origin = "origin" in rem["stdout"].splitlines()
+        else:
+            errors.append(f"Workspace is not a git repository: {ws}")
+
+    gh_path = resolve_gh_exe()
+    gh_auth_ok: bool | None = None
+    if check_remote and not no_pr:
+        if not gh_path:
+            warnings.append("gh CLI not found; Draft PR creation will be unavailable.")
+            gh_auth_ok = False
+        else:
+            ga = qwen_agent._run_process_tree([gh_path, "auth", "status"], cwd=ws if ws.exists() else ROOT_DIR, timeout=15)
+            gh_auth_ok = ga["exit_code"] == 0
+            if not gh_auth_ok:
+                warnings.append("gh auth status failed; Draft PR creation may fail.")
+    checks["git"] = {"is_git_repo": git_ok, "has_origin": has_origin, "gh_path": gh_path, "gh_auth_ok": gh_auth_ok}
+
+    # 6. GPU lock (read-only)
+    lock_info = qwen_agent.inspect_gpu_lock(lock_path)
+    checks["gpu_lock"] = lock_info
+    if lock_info.get("locked") and lock_info.get("pid") != os.getpid():
+        errors.append(
+            f"GPU lock is currently held by PID {lock_info.get('pid')} (run_id={lock_info.get('run_id')})."
+        )
+    elif lock_info.get("stale"):
+        warnings.append(f"Stale GPU lock detected at {lock_path} (will be cleaned on acquire).")
+
+    checks["stop_latch"] = STOP_LATCH_PATH.exists()
+    if checks["stop_latch"]:
+        warnings.append(f"Emergency STOP latch is set at {STOP_LATCH_PATH}.")
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "checks": checks,
+    }
+
+
+def _is_protected_branch(branch: str, protected_patterns: list[str]) -> bool:
+    b = (branch or "").strip()
+    if not b:
+        return False
+    for pat in protected_patterns:
+        if fnmatch.fnmatch(b, pat):
+            return True
+    return False
+
+
+def build_extra_env(repo_dir: Path) -> dict[str, str]:
+    """Build junction-free dependency env pointing to repo's .venv and node_modules."""
+    env: dict[str, str] = {
+        "PYTHONUTF8": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+    path_parts: list[str] = []
+    for venv_name in (".venv", "venv"):
+        scripts = repo_dir / venv_name / "Scripts"
+        if scripts.exists() and scripts.is_dir():
+            env["VIRTUAL_ENV"] = str(repo_dir / venv_name)
+            path_parts.append(str(scripts))
+            break
+    node_modules = repo_dir / "node_modules"
+    if node_modules.exists() and node_modules.is_dir():
+        env["NODE_PATH"] = str(node_modules)
+        nm_bin = node_modules / ".bin"
+        if nm_bin.exists():
+            path_parts.append(str(nm_bin))
+    if path_parts:
+        env["PATH"] = os.pathsep.join(path_parts + [os.environ.get("PATH", "")])
+    return env
+
+
+def _git(repo_or_ws: Path, args: list[str], timeout: int = 30) -> dict[str, Any]:
+    return qwen_agent._run_process_tree(["git", "-C", str(repo_or_ws), *args], cwd=repo_or_ws, timeout=timeout)
+
+
+def prepare_worktree(
+    repo_dir: str | Path,
+    run_id: str,
+    use_worktree: bool = True,
+    base_ref: str | None = None,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if qwen_agent.is_unc_path(repo_dir):
+        raise ValueError(f"UNC repository path is blocked: {repo_dir}")
+    repo = Path(repo_dir).resolve()
+    pol = policy or load_policy()
+    protected = pol.get("protected_branches") or DEFAULT_POLICY["protected_branches"]
+
+    gcd_res = _git(repo, ["rev-parse", "--git-common-dir"])
+    if gcd_res["exit_code"] != 0:
+        raise RuntimeError(f"Not a git repository: {repo} ({gcd_res['stderr'].strip()})")
+    raw_gcd = gcd_res["stdout"].strip()
+    git_common_dir = Path(raw_gcd)
+    if not git_common_dir.is_absolute():
+        git_common_dir = (repo / git_common_dir).resolve()
+    else:
+        git_common_dir = git_common_dir.resolve()
+
+    resolved_base_ref = base_ref
+    if not resolved_base_ref:
+        sym = _git(repo, ["symbolic-ref", "refs/remotes/origin/HEAD"])
+        if sym["exit_code"] == 0 and sym["stdout"].strip():
+            # e.g. refs/remotes/origin/main -> origin/main
+            ref_str = sym["stdout"].strip()
+            if ref_str.startswith("refs/remotes/"):
+                resolved_base_ref = ref_str[len("refs/remotes/") :]
+            else:
+                resolved_base_ref = ref_str
+        else:
+            resolved_base_ref = "HEAD"
+
+    sha_res = _git(repo, ["rev-parse", resolved_base_ref])
+    if sha_res["exit_code"] != 0:
+        sha_res = _git(repo, ["rev-parse", "HEAD"])
+        resolved_base_ref = "HEAD"
+    if sha_res["exit_code"] != 0:
+        raise RuntimeError(f"Unable to resolve base commit in {repo}: {sha_res['stderr'].strip()}")
+    base_sha = sha_res["stdout"].strip()
+
+    branch = f"qwen/{run_id}"
+    extra_env = build_extra_env(repo)
+
+    if use_worktree:
+        wt_root = git_common_dir / "qwen-worktrees"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        ws = wt_root / f"qwen-{run_id}"
+        if not ws.exists():
+            br_exists = _git(repo, ["show-ref", "--verify", f"refs/heads/{branch}"])["exit_code"] == 0
+            if br_exists:
+                add_res = _git(repo, ["worktree", "add", str(ws), branch])
+            else:
+                add_res = _git(repo, ["worktree", "add", "-b", branch, str(ws), base_sha])
+            if add_res["exit_code"] != 0:
+                raise RuntimeError(f"Failed to create git worktree at {ws}: {add_res['stderr'].strip()}")
+        gd = _git(ws, ["rev-parse", "--git-dir"])
+        wt_gitdir = Path(gd["stdout"].strip())
+        if not wt_gitdir.is_absolute():
+            wt_gitdir = (ws / wt_gitdir).resolve()
+        return {
+            "repo_dir": str(repo),
+            "workspace_dir": str(ws.resolve()),
+            "git_common_dir": str(git_common_dir),
+            "worktree_gitdir": str(wt_gitdir),
+            "branch": branch,
+            "base_ref": resolved_base_ref,
+            "base_sha": base_sha,
+            "use_worktree": True,
+            "extra_env": extra_env,
+        }
+
+    # --no-worktree fail-closed checks
+    st = _git(repo, ["status", "--porcelain"])
+    if st["stdout"].strip():
+        raise RuntimeError("--no-worktree refused: repository working tree is dirty.")
+    cur_br = _git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])["stdout"].strip()
+    if _is_protected_branch(cur_br, protected):
+        # Create isolated branch before modifying anything; fail-closed if current branch is protected and checkout fails
+        chk = _git(repo, ["checkout", "-b", branch, base_sha])
+        if chk["exit_code"] != 0:
+            raise RuntimeError(
+                f"--no-worktree refused on protected branch '{cur_br}' and could not create '{branch}': {chk['stderr']}"
+            )
+    else:
+        chk = _git(repo, ["checkout", "-B", branch, base_sha])
+        if chk["exit_code"] != 0:
+            raise RuntimeError(f"Failed to switch to branch '{branch}': {chk['stderr']}")
+
+    return {
+        "repo_dir": str(repo),
+        "workspace_dir": str(repo),
+        "git_common_dir": str(git_common_dir),
+        "worktree_gitdir": None,
+        "branch": branch,
+        "base_ref": resolved_base_ref,
+        "base_sha": base_sha,
+        "use_worktree": False,
+        "extra_env": extra_env,
+    }
+
+
+def extract_json_object(text: str) -> dict[str, Any]:
+    """Strip <think>...</think> blocks & markdown fences and parse first balanced JSON object."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = re.sub(r"```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("```", "").strip()
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    if start == -1:
+        raise ValueError("No JSON object found in model output.")
+    depth = 0
+    in_str = False
+    escape = False
+    for idx in range(start, len(cleaned)):
+        ch = cleaned[idx]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                candidate = cleaned[start : idx + 1]
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    return parsed
+                raise ValueError("Extracted JSON root is not an object.")
+    raise ValueError("Unbalanced JSON object in model output.")
+
+
+def canonical_plan_hash(plan: dict[str, Any]) -> str:
+    norm_files = sorted(str(f).replace("\\", "/").strip() for f in (plan.get("allowed_files") or []))
+    norm_tasks = [str(s).strip() for s in (plan.get("subtasks") or [])]
+    payload = json.dumps({"allowed_files": norm_files, "subtasks": norm_tasks}, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def is_secret_filename(rel_path: str, policy: dict[str, Any]) -> bool:
+    norm = rel_path.replace("\\", "/")
+    for pat in policy.get("secret_filename_regexes") or DEFAULT_POLICY["secret_filename_regexes"]:
+        if re.search(pat, norm, re.IGNORECASE):
+            return True
+    return False
+
+
+def scan_text_for_secrets(text: str, policy: dict[str, Any]) -> list[dict[str, str]]:
+    findings: list[dict[str, str]] = []
+    for pat in policy.get("secret_content_regexes") or DEFAULT_POLICY["secret_content_regexes"]:
+        for m in re.finditer(pat, text or ""):
+            snippet = m.group(0)
+            masked = snippet[:4] + "..." + snippet[-4:] if len(snippet) > 12 else "***"
+            findings.append({"pattern": pat, "match": masked})
+    return findings
+
+
+def redact_secrets(text: str, policy: dict[str, Any]) -> str:
+    out = text or ""
+    for pat in policy.get("secret_content_regexes") or DEFAULT_POLICY["secret_content_regexes"]:
+        out = re.sub(pat, "[REDACTED_SECRET]", out)
+    return out
+
+
+def detect_test_cheating(diff_text: str, test_file_globs: list[str] | None = None) -> dict[str, Any]:
+    """Inspect unified git diff strictly scoped to test files for skip markers or stripped assertions."""
+    globs = test_file_globs or DEFAULT_POLICY["test_file_globs"]
+    violations: list[str] = []
+
+    current_file: str | None = None
+    in_test_file = False
+    file_stats: dict[str, dict[str, Any]] = {}
+
+    for line in (diff_text or "").splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            b_path = parts[-1][2:] if len(parts) >= 4 and parts[-1].startswith("b/") else ""
+            current_file = b_path.replace("\\", "/")
+            in_test_file = bool(current_file and qwen_agent._matches_any_glob(current_file, globs))
+            if in_test_file and current_file not in file_stats:
+                file_stats[current_file] = {
+                    "added_asserts": 0,
+                    "removed_asserts": 0,
+                    "added_parametrize": False,
+                }
+            continue
+        if not in_test_file or not current_file:
+            continue
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            body = line[1:]
+            for rx in TEST_CHEAT_PATTERNS:
+                if rx.search(body):
+                    violations.append(f"{current_file}: added test skip/disable marker ({rx.pattern})")
+            if "@pytest.mark.parametrize" in body:
+                file_stats[current_file]["added_parametrize"] = True
+            if ASSERTION_RE.search(body):
+                file_stats[current_file]["added_asserts"] += 1
+        elif line.startswith("-"):
+            body = line[1:]
+            if ASSERTION_RE.search(body):
+                file_stats[current_file]["removed_asserts"] += 1
+
+    for fname, st in file_stats.items():
+        if st["removed_asserts"] > 0 and st["added_asserts"] == 0 and not st["added_parametrize"]:
+            violations.append(
+                f"{fname}: removed {st['removed_asserts']} assertion(s) with 0 replacement assertions"
+            )
+
+    return {"passed": len(violations) == 0, "violations": violations}
+
+
+def check_blast_radius(ws: Path, base_sha: str, policy: dict[str, Any]) -> dict[str, Any]:
+    limits = policy.get("blast_radius") or DEFAULT_POLICY["blast_radius"]
+    max_lines = int(limits.get("max_diff_lines", 2000))
+    max_deleted = int(limits.get("max_deleted_files", 5))
+
+    r = _git(ws, ["diff", "--numstat", base_sha])
+    changed_lines = 0
+    for line in r["stdout"].splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            for col in (parts[0], parts[1]):
+                if col.isdigit():
+                    changed_lines += int(col)
+
+    ds = _git(ws, ["diff", "--name-status", base_sha])
+    deleted_files = 0
+    for line in ds["stdout"].splitlines():
+        if line.startswith("D\t"):
+            deleted_files += 1
+
+    ok = changed_lines <= max_lines and deleted_files <= max_deleted
+    return {
+        "passed": ok,
+        "changed_lines": changed_lines,
+        "max_diff_lines": max_lines,
+        "deleted_files": deleted_files,
+        "max_deleted_files": max_deleted,
+    }
+
+
+def _find_secret_files_in_workspace(ws: Path, policy: dict[str, Any]) -> list[str]:
+    found: list[str] = []
+    for root, dirs, files in os.walk(ws):
+        dirs[:] = [d for d in dirs if d not in qwen_agent.SKIP_DIRS]
+        for fname in files:
+            p = Path(root) / fname
+            rel = str(p.relative_to(ws)).replace("\\", "/")
+            if is_secret_filename(rel, policy):
+                found.append(rel)
+    return found
+
+
+def _compute_error_fingerprint(text: str) -> str:
+    norm = re.sub(r"\d+\.\d+s|\b0x[0-9a-fA-F]+\b|line \d+", "", (text or "").strip())
+    norm = re.sub(r"\s+", " ", norm)[:2000]
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _update_recent_runs(entry: dict[str, Any], recent_path: Path = RECENT_RUNS_PATH) -> None:
+    try:
+        items: list[dict[str, Any]] = []
+        if recent_path.exists():
+            loaded = json.loads(recent_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                items = loaded
+        items = [x for x in items if x.get("run_id") != entry.get("run_id")]
+        items.insert(0, entry)
+        atomic_write_json(recent_path, items[:30])
+    except Exception:
+        pass
+
+
+@dataclasses.dataclass
+class RunContext:
+    run_id: str
+    task: str
+    repo_dir: Path
+    workspace_dir: Path
+    run_dir: Path
+    branch: str
+    base_ref: str
+    base_sha: str
+    use_worktree: bool
+    worktree_gitdir: str | None
+    extra_env: dict[str, str]
+    policy: dict[str, Any]
+    base_url: str = qwen_agent.DEFAULT_BASE_URL
+    local_only: bool = False
+    start_codex: bool = False
+    no_pr: bool = False
+    max_minutes: int = 45
+    stop_latch_path: Path = STOP_LATCH_PATH
+    state: dict[str, Any] = dataclasses.field(default_factory=dict)
+    started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
+
+    def audit(self, event: dict[str, Any]) -> None:
+        rec = {"timestamp": _utc_now(), "run_id": self.run_id, **event}
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        with (self.run_dir / "audit.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def save_state(self) -> None:
+        self.state["updated_at"] = _utc_now()
+        atomic_write_json(self.run_dir / "state.json", self.state)
+        _update_recent_runs(
+            {
+                "run_id": self.run_id,
+                "repo_dir": str(self.repo_dir),
+                "workspace_dir": str(self.workspace_dir),
+                "branch": self.branch,
+                "status": self.state.get("status"),
+                "stage": self.state.get("stage"),
+                "task": self.task[:160],
+                "pr_url": (self.state.get("publish_state") or {}).get("pr_url"),
+                "updated_at": self.state["updated_at"],
+            }
+        )
+
+    def should_stop(self) -> bool:
+        if self.stop_latch_path.exists():
+            return True
+        if (time.monotonic() - self.started_monotonic) > (self.max_minutes * 60):
+            return True
+        return False
+
+    def check_stop_or_budget(self) -> None:
+        if self.stop_latch_path.exists():
+            self.state["status"] = "stopped"
+            self.state["stop_reason"] = f"STOP latch detected at {self.stop_latch_path}"
+            self.save_state()
+            raise StagePauseError(self.state["stop_reason"])
+        elapsed_min = (time.monotonic() - self.started_monotonic) / 60.0
+        if elapsed_min > self.max_minutes:
+            self.state["status"] = "paused"
+            self.state["stop_reason"] = f"Time budget exceeded ({elapsed_min:.1f}m > {self.max_minutes}m)"
+            self.save_state()
+            raise StagePauseError(self.state["stop_reason"])
+
+
+def reset_worktree_to_base(ctx: RunContext, tag: str) -> Path:
+    diff_res = _git(ctx.workspace_dir, ["diff", "HEAD"])
+    status_res = _git(ctx.workspace_dir, ["status", "--short"])
+    archive = ctx.run_dir / f"{tag}.diff"
+    atomic_write_text(archive, f"# git status --short\n{status_res['stdout']}\n# git diff HEAD\n{diff_res['stdout']}")
+    _git(ctx.workspace_dir, ["reset", "--hard", ctx.base_sha])
+    _git(ctx.workspace_dir, ["clean", "-fd"])
+    ctx.audit({"stage": ctx.state.get("stage"), "action": "reset_worktree_to_base", "archive": str(archive)})
+    return archive
+
+
+def _prewarm_profile(ctx: RunContext, profile: str) -> str:
+    alias = qwen_agent.MODEL_PROFILES[profile]["alias"]
+    timeout = int(ctx.policy["escalation_policy"].get("prewarm_timeout_seconds", 300))
+    os.environ["QWEN_TEAM_CHILD"] = "1"
+    st = qwen_agent.ensure_server_running(ctx.base_url, profile=profile)
+    if st.get("llama_swap"):
+        qwen_agent.prewarm_model(ctx.base_url, alias, timeout=timeout)
+    return alias
+
+
+def _call_structured_json(
+    ctx: RunContext,
+    stage_name: str,
+    prompt: str,
+    system_prompt: str,
+    model_profile: str = "qwen4",
+) -> dict[str, Any]:
+    alias = _prewarm_profile(ctx, model_profile)
+    try:
+        res = qwen_agent.ask_qwen(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            reasoning_effort="low",
+            max_tokens=8192,
+            base_url=ctx.base_url,
+            model=alias,
+            auto_start=False,
+            model_profile=model_profile,
+            response_format={"type": "json_object"},
+        )
+    except Exception:
+        res = qwen_agent.ask_qwen(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            reasoning_effort="low",
+            max_tokens=8192,
+            base_url=ctx.base_url,
+            model=alias,
+            auto_start=False,
+            model_profile=model_profile,
+        )
+
+    raw = res.get("content") or ""
+    try:
+        return extract_json_object(raw)
+    except Exception:
+        # 1 JSON-repair turn with reasoning_effort="off"
+        repair_res = qwen_agent.ask_qwen(
+            prompt=f"Convert the following output into a single valid JSON object ONLY (no markdown, no explanation):\n\n{raw}",
+            system_prompt="Return only a valid JSON object.",
+            reasoning_effort="off",
+            max_tokens=8192,
+            base_url=ctx.base_url,
+            model=alias,
+            auto_start=False,
+            model_profile=model_profile,
+        )
+        repaired = repair_res.get("content") or ""
+        try:
+            return extract_json_object(repaired)
+        except Exception as exc:
+            raw_path = ctx.run_dir / f"{stage_name}_raw.txt"
+            atomic_write_text(raw_path, f"=== INITIAL ===\n{raw}\n\n=== REPAIR ===\n{repaired}\n")
+            ctx.state["status"] = "paused"
+            ctx.state["pause_reason"] = f"Malformed JSON in {stage_name}: {exc}"
+            ctx.save_state()
+            raise StagePauseError(ctx.state["pause_reason"]) from exc
+
+
+def compute_effective_context_tokens(ws: Path, plan: dict[str, Any], policy: dict[str, Any]) -> dict[str, int]:
+    disk_bytes = 0
+    for rel in plan.get("allowed_files") or []:
+        p = ws / rel
+        if p.exists() and p.is_file():
+            try:
+                disk_bytes += p.stat().st_size
+            except OSError:
+                pass
+    python_est = int(disk_bytes / 3.5) + 6000
+    model_est = int(plan.get("estimated_context_tokens") or 0)
+    disk_threshold = int(policy["escalation_policy"].get("max_context_disk_bytes_for_model_override", 122880))
+    effective = max(python_est, model_est) if disk_bytes > disk_threshold else python_est
+    return {
+        "disk_bytes": disk_bytes,
+        "python_estimated_tokens": python_est,
+        "model_estimated_tokens": model_est,
+        "effective_tokens": effective,
+    }
+
+
+def stage_plan(ctx: RunContext) -> dict[str, Any]:
+    ctx.check_stop_or_budget()
+    ctx.state["stage"] = "plan"
+    ctx.save_state()
+
+    alias = _prewarm_profile(ctx, "qwen4")
+    explore = qwen_agent.run_coding_task(
+        task=(
+            f"Inspect the repository (read-only) to understand files and tests relevant to this task:\n{ctx.task}\n\n"
+            "Use ListFiles, Read, and Grep to verify real paths. Then call `done` with a concise inventory."
+        ),
+        workspace_dir=str(ctx.workspace_dir),
+        max_iterations=8,
+        reasoning_effort="low",
+        base_url=ctx.base_url,
+        model=alias,
+        auto_start=False,
+        model_profile="qwen4",
+        read_only=True,
+        stop_check=ctx.should_stop,
+        audit_hook=lambda ev: ctx.audit({"stage": "plan", "model": alias, **ev}),
+    )
+
+    plan_prompt = (
+        f"Task:\n{ctx.task}\n\n"
+        f"Repository exploration summary:\n{explore['summary']}\n\n"
+        "Return a JSON object with keys:\n"
+        "- summary (string)\n"
+        "- subtasks (list of concise strings)\n"
+        "- allowed_files (list of relative file paths to create or modify)\n"
+        "- validation_command (string, e.g. pytest or python -m unittest)\n"
+        "- estimated_context_tokens (integer)\n"
+    )
+    plan = _call_structured_json(
+        ctx,
+        stage_name="plan",
+        prompt=plan_prompt,
+        system_prompt="You are a senior software architect. Output strictly valid JSON.",
+        model_profile="qwen4",
+    )
+    plan.setdefault("subtasks", [])
+    plan.setdefault("allowed_files", [])
+    plan.setdefault("validation_command", "")
+    token_info = compute_effective_context_tokens(ctx.workspace_dir, plan, ctx.policy)
+    plan["context_metrics"] = token_info
+
+    atomic_write_json(ctx.run_dir / "plan.json", plan)
+    ctx.state["plan"] = plan
+    ctx.audit({"stage": "plan", "model": alias, "allowed_files": plan["allowed_files"], **token_info})
+    ctx.save_state()
+    return plan
+
+
+def stage_code(ctx: RunContext, attempt: int, feedback: str = "", extra_allowed: list[str] | None = None) -> dict[str, Any]:
+    ctx.check_stop_or_budget()
+    ctx.state["stage"] = f"code_attempt_{attempt}"
+    ctx.save_state()
+
+    profile = "qwen3.8-flash-next"
+    try:
+        alias = _prewarm_profile(ctx, profile)
+    except Exception:
+        time.sleep(3.0)
+        try:
+            alias = _prewarm_profile(ctx, profile)
+        except Exception as exc:
+            if ctx.local_only:
+                profile = "qwen4"
+                alias = _prewarm_profile(ctx, profile)
+            else:
+                ctx.audit({"stage": "code", "model": profile, "error": str(exc), "action": "swap_failed"})
+                return {"swap_failed": True, "error": str(exc), "hit_max_iterations": False, "files_changed": []}
+
+    plan = ctx.state["plan"]
+    allowed = list(dict.fromkeys((plan.get("allowed_files") or []) + (extra_allowed or [])))
+    subtasks_txt = "\n".join(f"- {s}" for s in (plan.get("subtasks") or []))
+    task_prompt = f"Original Task:\n{ctx.task}\n\nPlan Summary:\n{plan.get('summary', '')}\n\nSubtasks:\n{subtasks_txt}"
+    if feedback:
+        task_prompt += f"\n\nFeedback / Previous Errors to Fix:\n{feedback}"
+
+    res = qwen_agent.run_coding_task(
+        task=task_prompt,
+        workspace_dir=str(ctx.workspace_dir),
+        allowed_files=allowed or None,
+        validation_command=plan.get("validation_command") or None,
+        max_iterations=15,
+        reasoning_effort="low",
+        base_url=ctx.base_url,
+        model=alias,
+        auto_start=False,
+        model_profile=profile,
+        shell_allowlist=ctx.policy.get("shell_allowlist"),
+        extra_blocked_patterns=ctx.policy.get("shell_blocklist_regexes"),
+        extra_env=ctx.extra_env,
+        stop_check=ctx.should_stop,
+        audit_hook=lambda ev: ctx.audit({"stage": f"code_{attempt}", "model": alias, **ev}),
+        command_timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
+    )
+
+    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
+    atomic_write_text(ctx.run_dir / f"changes_attempt_{attempt}.diff", diff_res["stdout"])
+    atomic_write_json(ctx.run_dir / f"coder_report_attempt_{attempt}.json", res)
+    ctx.audit({"stage": f"code_{attempt}", "model": alias, "files_changed": res.get("files_changed", [])})
+    ctx.save_state()
+    return res
+
+
+def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
+    ctx.check_stop_or_budget()
+    ctx.state["stage"] = f"test_attempt_{attempt}"
+    ctx.save_state()
+
+    profile = "qwen3.8-27b"
+    if not qwen_agent.is_profile_installed(profile):
+        profile = "qwen4"
+        ctx.state["tester_fallback"] = "qwen4"
+    try:
+        alias = _prewarm_profile(ctx, profile)
+    except Exception:
+        profile = "qwen4"
+        ctx.state["tester_fallback"] = "qwen4"
+        alias = _prewarm_profile(ctx, profile)
+
+    plan = ctx.state["plan"]
+    val_cmd = plan.get("validation_command") or ""
+    test_globs = ctx.policy.get("test_file_globs") or DEFAULT_POLICY["test_file_globs"]
+
+    res = qwen_agent.run_coding_task(
+        task=(
+            f"Verify the implementation for task:\n{ctx.task}\n\n"
+            "You may only create/edit test files matching the allowed test globs. "
+            "Run the validation command and report exact failures if any."
+        ),
+        workspace_dir=str(ctx.workspace_dir),
+        allowed_file_globs=test_globs,
+        validation_command=val_cmd or None,
+        max_iterations=10,
+        reasoning_effort="low",
+        base_url=ctx.base_url,
+        model=alias,
+        auto_start=False,
+        model_profile=profile,
+        shell_allowlist=ctx.policy.get("shell_allowlist"),
+        extra_blocked_patterns=ctx.policy.get("shell_blocklist_regexes"),
+        extra_env=ctx.extra_env,
+        stop_check=ctx.should_stop,
+        audit_hook=lambda ev: ctx.audit({"stage": f"test_{attempt}", "model": alias, **ev}),
+        command_timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
+    )
+
+    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
+    cheat = detect_test_cheating(diff_res["stdout"], test_globs)
+    val = res.get("validation")
+    val_passed = True if val is None else bool(val.get("passed"))
+    passed = val_passed and cheat["passed"]
+    err_output = ""
+    if val and not val.get("passed"):
+        err_output = val.get("output") or ""
+    if not cheat["passed"]:
+        err_output = (err_output + "\nANTI-CHEAT VIOLATIONS:\n" + "\n".join(cheat["violations"])).strip()
+
+    report = {
+        "attempt": attempt,
+        "model": alias,
+        "passed": passed,
+        "validation": val,
+        "anti_cheat": cheat,
+        "new_test_files": res.get("files_changed", []),
+        "error_output": err_output,
+        "error_fingerprint": _compute_error_fingerprint(err_output) if not passed else "",
+        "summary": res.get("summary", ""),
+    }
+    atomic_write_json(ctx.run_dir / f"test_report_attempt_{attempt}.json", report)
+    ctx.audit({"stage": f"test_{attempt}", "model": alias, "passed": passed, "anti_cheat_passed": cheat["passed"]})
+    ctx.save_state()
+    return report
+
+
+def _write_redacted_codex_handoff(ctx: RunContext, reason: str, triage: dict[str, Any] | None = None) -> Path:
+    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
+    plan = ctx.state.get("plan") or {}
+    body = [
+        f"# Codex Escalation Handoff ({ctx.run_id})",
+        f"\n## Task\n{ctx.task}",
+        f"\n## Escalation Reason\n{reason}",
+        f"\n## Plan\n```json\n{json.dumps(plan, indent=2, ensure_ascii=False)}\n```",
+    ]
+    if triage:
+        body.append(f"\n## Triage Analysis\n```json\n{json.dumps(triage, indent=2, ensure_ascii=False)}\n```")
+    if diff_res["stdout"].strip():
+        body.append(f"\n## Current Diff (truncated)\n```diff\n{qwen_agent._truncate(diff_res['stdout'], 12000)}\n```")
+
+    redacted = redact_secrets("\n".join(body) + "\n", ctx.policy)
+    out = ctx.run_dir / "codex_handoff.md"
+    atomic_write_text(out, redacted)
+    return out
+
+
+def stage_triage(ctx: RunContext, failure_context: str) -> dict[str, Any]:
+    ctx.check_stop_or_budget()
+    triage_idx = int(ctx.state.get("triage_count", 0)) + 1
+    ctx.state["triage_count"] = triage_idx
+    ctx.state["stage"] = f"triage_{triage_idx}"
+    ctx.save_state()
+
+    alias = _prewarm_profile(ctx, "qwen4")
+    qwen_agent.run_coding_task(
+        task=f"Read-only triage inspection for failed coding attempts:\n{failure_context[:4000]}",
+        workspace_dir=str(ctx.workspace_dir),
+        max_iterations=5,
+        reasoning_effort="low",
+        base_url=ctx.base_url,
+        model=alias,
+        auto_start=False,
+        model_profile="qwen4",
+        read_only=True,
+        stop_check=ctx.should_stop,
+        audit_hook=lambda ev: ctx.audit({"stage": f"triage_{triage_idx}", "model": alias, **ev}),
+    )
+
+    triage_prompt = (
+        f"Task:\n{ctx.task}\n\n"
+        f"Current Plan:\n{json.dumps(ctx.state.get('plan') or {}, indent=2)}\n\n"
+        f"Failure Details:\n{failure_context}\n\n"
+        "Return a JSON object with keys:\n"
+        '- root_cause_category: one of "plan_gap", "implementation_bug", "beyond_local_capability"\n'
+        '- decision: one of "REPLAN", "ESCALATE"\n'
+        "- root_cause_summary (string)\n"
+        "- reset_before_codex (boolean)\n"
+        "- updated_plan (object with summary, subtasks, allowed_files, validation_command)\n"
+    )
+    triage = _call_structured_json(
+        ctx,
+        stage_name=f"triage_{triage_idx}",
+        prompt=triage_prompt,
+        system_prompt="You are a principal engineer performing root-cause triage. Return valid JSON only.",
+        model_profile="qwen4",
+    )
+
+    # Hardened Confirmation-Bias Guard (enforced in Python, never by LLM)
+    max_replan = int(ctx.policy["escalation_policy"].get("max_replan", 1))
+    replan_count = int(ctx.state.get("replan_count", 0))
+    old_hash = canonical_plan_hash(ctx.state.get("plan") or {})
+    upd = triage.get("updated_plan") if isinstance(triage.get("updated_plan"), dict) else {}
+    new_hash = canonical_plan_hash(upd) if upd else old_hash
+
+    can_replan = (
+        replan_count < max_replan
+        and triage.get("decision") == "REPLAN"
+        and triage.get("root_cause_category") == "plan_gap"
+        and bool(upd)
+        and new_hash != old_hash
+    )
+    triage["enforced_decision"] = "REPLAN" if can_replan else "ESCALATE"
+    triage["plan_hash_changed"] = new_hash != old_hash
+
+    atomic_write_json(ctx.run_dir / f"triage_attempt_{triage_idx}.json", triage)
+    ctx.audit(
+        {
+            "stage": f"triage_{triage_idx}",
+            "model": alias,
+            "root_cause_category": triage.get("root_cause_category"),
+            "enforced_decision": triage["enforced_decision"],
+        }
+    )
+    ctx.save_state()
+    return triage
+
+
+def stage_codex_escalate(
+    ctx: RunContext,
+    reason: str,
+    root_cause_category: str = "implementation_bug",
+    reset_before_codex: bool = False,
+    triage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ctx.check_stop_or_budget()
+    ctx.state["stage"] = "codex_escalate"
+    ctx.save_state()
+
+    # Pre-Codex --no-worktree secret file fail-closed guard
+    if not ctx.use_worktree:
+        secret_files = _find_secret_files_in_workspace(ctx.workspace_dir, ctx.policy)
+        if secret_files:
+            msg = f"Refusing Codex escalation in --no-worktree mode: secret files present: {secret_files[:5]}"
+            ctx.audit({"stage": "codex_escalate", "policy_decision": f"deny: {msg}"})
+            raise RuntimeError(msg)
+
+    codex_calls = int(ctx.state.get("codex_calls", 0))
+    max_codex = int(ctx.policy["escalation_policy"].get("max_codex_calls", 1))
+    if codex_calls >= max_codex:
+        raise RuntimeError(f"max_codex_calls ({max_codex}) already reached.")
+
+    handoff_path = _write_redacted_codex_handoff(ctx, reason=reason, triage=triage)
+    pre_diff = ctx.run_dir / f"pre_codex_attempt_{codex_calls + 1}.diff"
+    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
+    atomic_write_text(pre_diff, diff_res["stdout"])
+
+    # Selective reset: reset ONLY on plan_gap or explicit reset_before_codex
+    if root_cause_category == "plan_gap" or reset_before_codex:
+        reset_worktree_to_base(ctx, f"pre_codex_reset_{codex_calls + 1}")
+
+    codex_bin = resolve_codex_cmd()
+    if not codex_bin:
+        ctx.state["status"] = "paused"
+        ctx.state["pause_reason"] = "codex.cmd not found"
+        ctx.save_state()
+        raise StagePauseError("codex.cmd not found")
+
+    last_msg_path = ctx.run_dir / "codex_last.md"
+    cmd = [
+        codex_bin,
+        "exec",
+        "--cd",
+        str(ctx.workspace_dir),
+        "--sandbox",
+        "workspace-write",
+        "--approve-for-me",
+        "--ephemeral",
+    ]
+    if ctx.use_worktree and ctx.worktree_gitdir:
+        cmd += ["--add-dir", str(ctx.worktree_gitdir)]
+    cmd += ["--output-last-message", str(last_msg_path), "-"]
+
+    codex_env = {
+        **ctx.extra_env,
+        "PYTHONUTF8": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "HTTP_PROXY": "http://127.0.0.1:8789",
+        "HTTPS_PROXY": "http://127.0.0.1:8789",
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+    }
+    handoff_prompt = handoff_path.read_text(encoding="utf-8")
+    codex_timeout = int(ctx.policy["escalation_policy"].get("codex_timeout_seconds", 900))
+    res = qwen_agent._run_process_tree(
+        cmd,
+        cwd=ctx.workspace_dir,
+        timeout=codex_timeout,
+        env=codex_env,
+        stdin_text=handoff_prompt,
+    )
+    ctx.state["codex_calls"] = codex_calls + 1
+    ctx.audit({"stage": "codex_escalate", "command": " ".join(cmd), "exit_code": res["exit_code"], "timed_out": res["timed_out"]})
+
+    if res["exit_code"] != 0:
+        ctx.state["status"] = "paused"
+        ctx.state["pause_reason"] = f"Codex CLI exited with code {res['exit_code']}"
+        ctx.save_state()
+        raise StagePauseError(ctx.state["pause_reason"])
+
+    # Deterministic validation + test-cheating guard after Codex
+    plan = ctx.state.get("plan") or {}
+    val_cmd = plan.get("validation_command") or ""
+    val_passed = True
+    val_out = ""
+    if val_cmd:
+        ok, vreason = qwen_agent.validate_shell_command(
+            val_cmd,
+            shell_allowlist=ctx.policy.get("shell_allowlist"),
+            extra_blocked_patterns=ctx.policy.get("shell_blocklist_regexes"),
+        )
+        if not ok:
+            val_passed = False
+            val_out = f"Blocked validation command: {vreason}"
+        else:
+            vr = qwen_agent._run_process_tree(
+                val_cmd,
+                cwd=ctx.workspace_dir,
+                timeout=int(ctx.policy["escalation_policy"].get("command_timeout_seconds", 120)),
+                env=ctx.extra_env,
+            )
+            val_passed = vr["exit_code"] == 0
+            val_out = (vr["stdout"] + "\n" + vr["stderr"]).strip()
+
+    post_diff = _git(ctx.workspace_dir, ["diff", ctx.base_sha])["stdout"]
+    cheat = detect_test_cheating(post_diff, ctx.policy.get("test_file_globs"))
+    overall_passed = val_passed and cheat["passed"]
+
+    out = {
+        "exit_code": res["exit_code"],
+        "validation_passed": overall_passed,
+        "validation_output": qwen_agent._truncate(val_out, 4000),
+        "anti_cheat": cheat,
+        "last_message_path": str(last_msg_path),
+    }
+    atomic_write_json(ctx.run_dir / "codex_result.json", out)
+    ctx.state["post_codex_validation_passed"] = overall_passed
+    ctx.save_state()
+    return out
+
+
+def stage_review(ctx: RunContext, post_codex: bool = False) -> dict[str, Any]:
+    ctx.check_stop_or_budget()
+    stage_label = "post_codex_review" if post_codex else "review"
+    ctx.state["stage"] = stage_label
+    ctx.save_state()
+
+    alias = _prewarm_profile(ctx, "qwen4")
+    diff_res = _git(ctx.workspace_dir, ["diff", ctx.base_sha])
+    qwen_agent.run_coding_task(
+        task=f"Read-only code review of changes for task:\n{ctx.task}\nInspect modified files and call done.",
+        workspace_dir=str(ctx.workspace_dir),
+        max_iterations=6,
+        reasoning_effort="low",
+        base_url=ctx.base_url,
+        model=alias,
+        auto_start=False,
+        model_profile="qwen4",
+        read_only=True,
+        stop_check=ctx.should_stop,
+        audit_hook=lambda ev: ctx.audit({"stage": stage_label, "model": alias, **ev}),
+    )
+
+    rev_prompt = (
+        f"Task:\n{ctx.task}\n\n"
+        f"Post-Codex Final Review: {post_codex}\n\n"
+        f"Diff:\n```diff\n{qwen_agent._truncate(diff_res['stdout'], 14000)}\n```\n\n"
+        "Return a JSON object with keys:\n"
+        '- decision: one of "APPROVE", "REVISE", "ESCALATE"\n'
+        "- summary (string)\n"
+        "- issues (list of strings)\n"
+        "- pr_title (string)\n"
+        "- pr_body (markdown string)\n"
+    )
+    review = _call_structured_json(
+        ctx,
+        stage_name=stage_label,
+        prompt=rev_prompt,
+        system_prompt="You are a strict code reviewer. Output valid JSON only.",
+        model_profile="qwen4",
+    )
+    atomic_write_json(ctx.run_dir / "review.json", review)
+    pr_body = review.get("pr_body") or f"## Summary\n\n{review.get('summary') or ctx.task}\n"
+    atomic_write_text(ctx.run_dir / "pr_body.md", pr_body)
+    ctx.state["review"] = review
+    ctx.audit({"stage": stage_label, "model": alias, "decision": review.get("decision")})
+    ctx.save_state()
+    return review
+
+
+def _hold_run(ctx: RunContext, reason: str) -> dict[str, Any]:
+    ctx.state["status"] = "held"
+    ctx.state["stage"] = "hold"
+    ctx.state["hold_reason"] = reason
+    ctx.audit({"stage": "hold", "reason": reason})
+    ctx.save_state()
+    return {
+        "run_id": ctx.run_id,
+        "status": "held",
+        "reason": reason,
+        "branch": ctx.branch,
+        "workspace_dir": str(ctx.workspace_dir),
+    }
+
+
+def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
+    ctx.check_stop_or_budget()
+    ctx.state["stage"] = "publish"
+    ctx.save_state()
+
+    # Protected-branch check
+    cur_br = _git(ctx.workspace_dir, ["rev-parse", "--abbrev-ref", "HEAD"])["stdout"].strip()
+    if _is_protected_branch(cur_br, ctx.policy.get("protected_branches") or DEFAULT_POLICY["protected_branches"]):
+        return _hold_run(ctx, f"Refused to commit/push on protected branch '{cur_br}'.")
+
+    # Blast radius guard
+    br = check_blast_radius(ctx.workspace_dir, ctx.base_sha, ctx.policy)
+    if not br["passed"]:
+        return _hold_run(
+            ctx,
+            f"Blast radius exceeded: {br['changed_lines']} lines (max {br['max_diff_lines']}), "
+            f"{br['deleted_files']} deleted files (max {br['max_deleted_files']}).",
+        )
+
+    pub = ctx.state.setdefault("publish_state", {"committed_sha": None, "pushed": False, "pr_url": None})
+
+    # 1. Idempotent commit
+    if not pub.get("committed_sha"):
+        st = _git(ctx.workspace_dir, ["status", "--porcelain"])
+        files_to_add: list[str] = []
+        for line in st["stdout"].splitlines():
+            if not line.strip():
+                continue
+            rel = line[3:].strip()
+            if " -> " in rel:
+                rel = rel.split(" -> ")[-1].strip()
+            rel = rel.strip('"')
+            if is_secret_filename(rel, ctx.policy):
+                return _hold_run(ctx, f"Secret filename blocked from staging: {rel}")
+            files_to_add.append(rel)
+
+        if files_to_add:
+            add_res = _git(ctx.workspace_dir, ["add", "--", *files_to_add])
+            if add_res["exit_code"] != 0:
+                return _hold_run(ctx, f"git add failed: {add_res['stderr'].strip()}")
+
+        staged_diff = _git(ctx.workspace_dir, ["diff", "--cached"])["stdout"]
+        secret_hits = scan_text_for_secrets(staged_diff, ctx.policy)
+        if secret_hits:
+            _git(ctx.workspace_dir, ["reset"])
+            ctx.audit({"stage": "publish", "policy_decision": "deny_secret_scan", "findings": secret_hits})
+            return _hold_run(ctx, f"Secret scan blocked commit/push ({len(secret_hits)} finding(s)).")
+
+        if staged_diff.strip():
+            title = (ctx.state.get("review") or {}).get("pr_title") or f"qwen-team: {ctx.task[:60]}"
+            cm = _git(ctx.workspace_dir, ["commit", "-m", title])
+            if cm["exit_code"] != 0:
+                return _hold_run(ctx, f"git commit failed: {cm['stderr'].strip()}")
+        head_sha = _git(ctx.workspace_dir, ["rev-parse", "HEAD"])["stdout"].strip()
+        pub["committed_sha"] = head_sha
+        ctx.save_state()
+
+    if ctx.no_pr:
+        ctx.state["status"] = "completed"
+        ctx.save_state()
+        return {
+            "run_id": ctx.run_id,
+            "status": "completed",
+            "branch": ctx.branch,
+            "committed_sha": pub["committed_sha"],
+            "pr_url": None,
+            "workspace_dir": str(ctx.workspace_dir),
+        }
+
+    # 2. Idempotent push
+    if not pub.get("pushed"):
+        push_res = _git(ctx.workspace_dir, ["push", "-u", "origin", ctx.branch], timeout=60)
+        if push_res["exit_code"] != 0:
+            ctx.state["status"] = "paused"
+            ctx.state["pause_reason"] = f"git push failed: {push_res['stderr'].strip()}"
+            ctx.save_state()
+            raise StagePauseError(ctx.state["pause_reason"])
+        pub["pushed"] = True
+        ctx.save_state()
+
+    # 3. Idempotent gh pr create --draft
+    if not pub.get("pr_url"):
+        gh = resolve_gh_exe()
+        if not gh:
+            ctx.state["status"] = "paused"
+            ctx.state["pause_reason"] = "gh CLI not found for Draft PR creation"
+            ctx.save_state()
+            raise StagePauseError(ctx.state["pause_reason"])
+        title = (ctx.state.get("review") or {}).get("pr_title") or f"qwen-team: {ctx.task[:60]}"
+        body_file = ctx.run_dir / "pr_body.md"
+        if not body_file.exists():
+            atomic_write_text(body_file, f"Automated draft PR for task:\n\n{ctx.task}\n")
+        pr_res = qwen_agent._run_process_tree(
+            [gh, "pr", "create", "--draft", "--title", title, "--body-file", str(body_file)],
+            cwd=ctx.workspace_dir,
+            timeout=60,
+        )
+        if pr_res["exit_code"] != 0:
+            ctx.state["status"] = "paused"
+            ctx.state["pause_reason"] = f"gh pr create failed: {pr_res['stderr'].strip()}"
+            ctx.save_state()
+            raise StagePauseError(ctx.state["pause_reason"])
+        pub["pr_url"] = pr_res["stdout"].strip().splitlines()[-1].strip() if pr_res["stdout"].strip() else ""
+        ctx.save_state()
+
+    ctx.state["status"] = "completed"
+    ctx.audit({"stage": "publish", "committed_sha": pub["committed_sha"], "pr_url": pub["pr_url"]})
+    ctx.save_state()
+    return {
+        "run_id": ctx.run_id,
+        "status": "completed",
+        "branch": ctx.branch,
+        "committed_sha": pub["committed_sha"],
+        "pr_url": pub["pr_url"],
+        "workspace_dir": str(ctx.workspace_dir),
+    }
+
+
+def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
+    ep = ctx.policy["escalation_policy"]
+    max_code = int(ep.get("max_code_attempts_per_plan", 2))
+    max_rev_revisions = int(ep.get("max_review_revisions", 1))
+    max_codex = int(ep.get("max_codex_calls", 1))
+    max_ctx_tokens = int(ep.get("max_context_tokens", 48000))
+
+    # Stage 1: Plan (if not already planned on resume)
+    if not ctx.state.get("plan"):
+        plan = stage_plan(ctx)
+    else:
+        plan = ctx.state["plan"]
+
+    # Check if already at publish stage on resume
+    if ctx.state.get("stage") == "publish":
+        return stage_publish_pr(ctx)
+
+    # Physical limit or --start-codex pre-escalation ONLY
+    effective_tokens = int((plan.get("context_metrics") or {}).get("effective_tokens") or 0)
+    if (ctx.start_codex or effective_tokens > max_ctx_tokens) and not ctx.local_only:
+        if int(ctx.state.get("codex_calls", 0)) < max_codex:
+            reason = "--start-codex requested" if ctx.start_codex else f"Context size {effective_tokens} > {max_ctx_tokens}"
+            codex_res = stage_codex_escalate(ctx, reason=reason, root_cause_category="beyond_local_capability")
+            rev = stage_review(ctx, post_codex=True)
+            if rev.get("decision") == "APPROVE" and codex_res.get("validation_passed"):
+                return stage_publish_pr(ctx)
+            return _hold_run(ctx, f"Post-Codex gate held (decision={rev.get('decision')}, validation={codex_res.get('validation_passed')}).")
+
+    # Bounded Local-First Loop
+    feedback = ""
+    extra_allowed: list[str] = []
+    while True:
+        ctx.check_stop_or_budget()
+        cycle_attempt = int(ctx.state.get("cycle_attempt", 0))
+        total_attempt = int(ctx.state.get("total_code_attempts", 0))
+
+        # Inner Coder -> Tester cycle (max_code_attempts_per_plan)
+        passed_tests = False
+        last_fp = ctx.state.get("last_error_fingerprint") or ""
+        failure_summary = ""
+
+        while cycle_attempt < max_code:
+            cycle_attempt += 1
+            total_attempt += 1
+            ctx.state["cycle_attempt"] = cycle_attempt
+            ctx.state["total_code_attempts"] = total_attempt
+            ctx.save_state()
+
+            code_res = stage_code(ctx, attempt=total_attempt, feedback=feedback, extra_allowed=extra_allowed)
+            if code_res.get("swap_failed"):
+                failure_summary = f"Coder swap failed: {code_res.get('error')}"
+                break
+            if code_res.get("hit_max_iterations"):
+                failure_summary = f"Coder reached max_iterations on attempt {total_attempt}."
+                break
+
+            test_res = stage_test(ctx, attempt=total_attempt)
+            if test_res["passed"]:
+                passed_tests = True
+                break
+
+            fp = test_res.get("error_fingerprint") or ""
+            failure_summary = test_res.get("error_output") or test_res.get("summary") or "Tests failed."
+            # Blame-inversion guard: allow Coder to fix newly created failing tests
+            if test_res.get("new_test_files"):
+                extra_allowed = list(dict.fromkeys(extra_allowed + test_res["new_test_files"]))
+            feedback = failure_summary
+
+            if last_fp and fp and fp == last_fp:
+                ctx.audit({"stage": "cycle", "action": "repeated_error_fingerprint", "fingerprint": fp})
+                break
+            last_fp = fp
+            ctx.state["last_error_fingerprint"] = last_fp
+            ctx.save_state()
+
+        if passed_tests:
+            rev = stage_review(ctx, post_codex=False)
+            decision = str(rev.get("decision") or "").upper()
+            if decision == "APPROVE":
+                return stage_publish_pr(ctx)
+            if decision == "REVISE":
+                rev_count = int(ctx.state.get("review_rev_count", 0))
+                if rev_count < max_rev_revisions:
+                    ctx.state["review_rev_count"] = rev_count + 1
+                    # Focused single Coder -> Tester pass
+                    ctx.state["cycle_attempt"] = max_code - 1
+                    ctx.state["last_error_fingerprint"] = ""
+                    issues = "\n".join(f"- {i}" for i in (rev.get("issues") or []))
+                    feedback = f"Reviewer requested revision:\n{rev.get('summary', '')}\n{issues}"
+                    ctx.save_state()
+                    continue
+                return _hold_run(ctx, f"Reviewer requested REVISE after max_review_revisions ({max_rev_revisions}).")
+            if decision == "ESCALATE":
+                if not ctx.local_only and int(ctx.state.get("codex_calls", 0)) < max_codex:
+                    codex_res = stage_codex_escalate(
+                        ctx,
+                        reason=f"Reviewer escalated: {rev.get('summary', '')}",
+                        root_cause_category="implementation_bug",
+                        reset_before_codex=False,
+                    )
+                    post_rev = stage_review(ctx, post_codex=True)
+                    if post_rev.get("decision") == "APPROVE" and codex_res.get("validation_passed"):
+                        return stage_publish_pr(ctx)
+                    return _hold_run(
+                        ctx,
+                        f"Post-Codex gate held (decision={post_rev.get('decision')}, validation={codex_res.get('validation_passed')}).",
+                    )
+                return _hold_run(ctx, "Reviewer requested ESCALATE but Codex escalation is unavailable or exhausted.")
+            return _hold_run(ctx, f"Unexpected Reviewer decision: {decision}")
+
+        # Stage 1b: Triage & Replan Gate
+        triage = stage_triage(ctx, failure_context=failure_summary)
+        if triage.get("enforced_decision") == "REPLAN":
+            reset_worktree_to_base(ctx, f"abandoned_attempt_{total_attempt}")
+            new_plan = triage["updated_plan"]
+            new_plan.setdefault("validation_command", plan.get("validation_command", ""))
+            new_plan["context_metrics"] = compute_effective_context_tokens(ctx.workspace_dir, new_plan, ctx.policy)
+            atomic_write_json(ctx.run_dir / "plan.json", new_plan)
+            ctx.state["plan"] = new_plan
+            ctx.state["replan_count"] = int(ctx.state.get("replan_count", 0)) + 1
+            ctx.state["cycle_attempt"] = 0
+            ctx.state["last_error_fingerprint"] = ""
+            feedback = f"Replanned after triage: {triage.get('root_cause_summary', '')}"
+            extra_allowed = []
+            ctx.save_state()
+            continue
+
+        # Escalate to Codex CLI (One-Way Gate)
+        if ctx.local_only or int(ctx.state.get("codex_calls", 0)) >= max_codex:
+            return _hold_run(ctx, f"Triage escalated ({triage.get('root_cause_summary', '')}) in local-only/exhausted mode.")
+
+        codex_res = stage_codex_escalate(
+            ctx,
+            reason=triage.get("root_cause_summary") or failure_summary,
+            root_cause_category=str(triage.get("root_cause_category") or "implementation_bug"),
+            reset_before_codex=bool(triage.get("reset_before_codex", False)),
+            triage=triage,
+        )
+        post_rev = stage_review(ctx, post_codex=True)
+        if post_rev.get("decision") == "APPROVE" and codex_res.get("validation_passed"):
+            return stage_publish_pr(ctx)
+        return _hold_run(
+            ctx,
+            f"Post-Codex gate held (decision={post_rev.get('decision')}, validation={codex_res.get('validation_passed')}).",
+        )
+
+
+def run_pipeline(
+    task: str,
+    workspace_dir: str | Path,
+    local_only: bool = False,
+    start_codex: bool = False,
+    no_pr: bool = False,
+    use_worktree: bool = True,
+    base_ref: str | None = None,
+    max_minutes: int | None = None,
+    base_url: str = qwen_agent.DEFAULT_BASE_URL,
+    run_id: str | None = None,
+    skip_doctor: bool = False,
+    lock_path: Path = GPU_LOCK_PATH,
+    stop_latch_path: Path = STOP_LATCH_PATH,
+) -> dict[str, Any]:
+    if qwen_agent.is_unc_path(workspace_dir):
+        raise ValueError(f"UNC workspace_dir is blocked: {workspace_dir}")
+    repo = Path(workspace_dir).resolve()
+    policy = load_policy()
+    rid = run_id or datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
+
+    if not skip_doctor:
+        doc = run_doctor(repo, check_remote=not no_pr, read_only_lock=True, base_url=base_url, local_only=local_only, no_pr=no_pr, lock_path=lock_path)
+        if not doc["ok"]:
+            raise RuntimeError("Preflight doctor failed: " + "; ".join(doc["errors"]))
+
+    with GpuLock(run_id=rid, lock_path=lock_path):
+        wt = prepare_worktree(repo, run_id=rid, use_worktree=use_worktree, base_ref=base_ref, policy=policy)
+        run_dir = repo / ".qwen-team" / "runs" / rid
+        run_dir.mkdir(parents=True, exist_ok=True)
+        eff_minutes = int(max_minutes if max_minutes is not None else policy["escalation_policy"].get("max_minutes", 45))
+
+        ctx = RunContext(
+            run_id=rid,
+            task=task,
+            repo_dir=repo,
+            workspace_dir=Path(wt["workspace_dir"]),
+            run_dir=run_dir,
+            branch=wt["branch"],
+            base_ref=wt["base_ref"],
+            base_sha=wt["base_sha"],
+            use_worktree=wt["use_worktree"],
+            worktree_gitdir=wt["worktree_gitdir"],
+            extra_env=wt["extra_env"],
+            policy=policy,
+            base_url=base_url,
+            local_only=local_only,
+            start_codex=start_codex,
+            no_pr=no_pr,
+            max_minutes=eff_minutes,
+            stop_latch_path=stop_latch_path,
+            state={
+                "run_id": rid,
+                "task": task,
+                "repo_dir": str(repo),
+                "workspace_dir": wt["workspace_dir"],
+                "branch": wt["branch"],
+                "base_ref": wt["base_ref"],
+                "base_sha": wt["base_sha"],
+                "use_worktree": wt["use_worktree"],
+                "worktree_gitdir": wt["worktree_gitdir"],
+                "local_only": local_only,
+                "start_codex": start_codex,
+                "no_pr": no_pr,
+                "status": "running",
+                "stage": "init",
+                "replan_count": 0,
+                "review_rev_count": 0,
+                "codex_calls": 0,
+                "cycle_attempt": 0,
+                "total_code_attempts": 0,
+                "started_at": _utc_now(),
+            },
+        )
+        ctx.save_state()
+        try:
+            return _execute_state_machine(ctx)
+        except StagePauseError as exc:
+            return {
+                "run_id": rid,
+                "status": ctx.state.get("status", "paused"),
+                "reason": str(exc),
+                "branch": ctx.branch,
+                "workspace_dir": str(ctx.workspace_dir),
+            }
+
+
+def resume_pipeline(
+    workspace_dir: str | Path,
+    run_id: str,
+    base_url: str = qwen_agent.DEFAULT_BASE_URL,
+    lock_path: Path = GPU_LOCK_PATH,
+    stop_latch_path: Path = STOP_LATCH_PATH,
+) -> dict[str, Any]:
+    if qwen_agent.is_unc_path(workspace_dir):
+        raise ValueError(f"UNC workspace_dir is blocked: {workspace_dir}")
+    repo = Path(workspace_dir).resolve()
+    run_dir = repo / ".qwen-team" / "runs" / run_id
+    state_path = run_dir / "state.json"
+    if not state_path.exists():
+        raise FileNotFoundError(f"Run state not found: {state_path}")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    policy = load_policy()
+
+    with GpuLock(run_id=run_id, lock_path=lock_path):
+        state["status"] = "running"
+        ctx = RunContext(
+            run_id=run_id,
+            task=state["task"],
+            repo_dir=repo,
+            workspace_dir=Path(state["workspace_dir"]),
+            run_dir=run_dir,
+            branch=state["branch"],
+            base_ref=state["base_ref"],
+            base_sha=state["base_sha"],
+            use_worktree=bool(state.get("use_worktree", True)),
+            worktree_gitdir=state.get("worktree_gitdir"),
+            extra_env=build_extra_env(repo),
+            policy=policy,
+            base_url=base_url,
+            local_only=bool(state.get("local_only", False)),
+            start_codex=bool(state.get("start_codex", False)),
+            no_pr=bool(state.get("no_pr", False)),
+            max_minutes=int(policy["escalation_policy"].get("max_minutes", 45)),
+            stop_latch_path=stop_latch_path,
+            state=state,
+        )
+        ctx.save_state()
+        try:
+            return _execute_state_machine(ctx)
+        except StagePauseError as exc:
+            return {
+                "run_id": run_id,
+                "status": ctx.state.get("status", "paused"),
+                "reason": str(exc),
+                "branch": ctx.branch,
+                "workspace_dir": str(ctx.workspace_dir),
+            }
+
+
+def clean_runs(
+    repo_dir: str | Path,
+    older_than_days: int = 7,
+    keep: int = 10,
+    lock_path: Path = GPU_LOCK_PATH,
+) -> dict[str, Any]:
+    if qwen_agent.is_unc_path(repo_dir):
+        raise ValueError(f"UNC path blocked: {repo_dir}")
+    repo = Path(repo_dir).resolve()
+    lock_info = qwen_agent.inspect_gpu_lock(lock_path)
+    active_run_id = lock_info.get("run_id") if lock_info.get("locked") else None
+
+    removed_worktrees: list[str] = []
+    removed_runs: list[str] = []
+    cutoff = time.time() - (older_than_days * 86400)
+
+    gcd_res = _git(repo, ["rev-parse", "--git-common-dir"])
+    if gcd_res["exit_code"] == 0:
+        raw_gcd = gcd_res["stdout"].strip()
+        gcd = Path(raw_gcd) if Path(raw_gcd).is_absolute() else (repo / raw_gcd).resolve()
+        wt_root = gcd / "qwen-worktrees"
+        if wt_root.exists():
+            wt_dirs = sorted(
+                [p for p in wt_root.iterdir() if p.is_dir() and p.name.startswith("qwen-")],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for idx, p in enumerate(wt_dirs):
+                rid = p.name[len("qwen-") :]
+                if rid == active_run_id or idx < keep:
+                    continue
+                if p.stat().st_mtime < cutoff:
+                    _git(repo, ["worktree", "remove", "--force", str(p)])
+                    removed_worktrees.append(str(p))
+            _git(repo, ["worktree", "prune"])
+
+    runs_root = repo / ".qwen-team" / "runs"
+    if runs_root.exists():
+        run_dirs = sorted([p for p in runs_root.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)
+        for idx, p in enumerate(run_dirs):
+            if p.name == active_run_id or idx < keep:
+                continue
+            if p.stat().st_mtime < cutoff:
+                shutil.rmtree(p, ignore_errors=True)
+                removed_runs.append(p.name)
+
+    return {"removed_worktrees": removed_worktrees, "removed_runs": removed_runs}
+
+
+def run_queue(
+    queue_file: str | Path,
+    repo_dir: str | Path,
+    local_only: bool = False,
+    no_pr: bool = False,
+    base_url: str = qwen_agent.DEFAULT_BASE_URL,
+) -> dict[str, Any]:
+    qpath = Path(queue_file).resolve()
+    repo = Path(repo_dir).resolve()
+    results: list[dict[str, Any]] = []
+    for idx, line in enumerate(qpath.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        task = item["task"]
+        item_repo = item.get("workspace_dir") or str(repo)
+        try:
+            res = run_pipeline(
+                task=task,
+                workspace_dir=item_repo,
+                local_only=bool(item.get("local_only", local_only)),
+                no_pr=bool(item.get("no_pr", no_pr)),
+                base_url=base_url,
+            )
+            results.append({"index": idx, "task": task, **res})
+        except Exception as exc:
+            results.append({"index": idx, "task": task, "status": "failed", "error": str(exc)})
+
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    digest_path = repo / ".qwen-team" / f"digest-{ts}.md"
+    lines = [f"# qwen-team Queue Digest ({ts})\n"]
+    for r in results:
+        lines.append(f"- **#{r['index']}** [{r.get('status')}] {r['task'][:100]} -> branch={r.get('branch')} pr={r.get('pr_url')} err={r.get('error') or r.get('reason') or ''}")
+    atomic_write_text(digest_path, "\n".join(lines) + "\n")
+    return {"digest_path": str(digest_path), "results": results}
+
+
+def _parse_duration_days(val: str) -> int:
+    s = (val or "7d").strip().lower()
+    if s.endswith("d"):
+        return int(s[:-1])
+    return int(s)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="qwen-team single-GPU multi-agent coding pipeline")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_run = sub.add_parser("run", help="Run a task through the qwen-team pipeline")
+    p_run.add_argument("-p", "--prompt", required=True)
+    p_run.add_argument("--cwd", default=os.getcwd())
+    p_run.add_argument("--local-only", action="store_true")
+    p_run.add_argument("--start-codex", action="store_true")
+    p_run.add_argument("--no-pr", action="store_true")
+    p_run.add_argument("--no-worktree", action="store_true")
+    p_run.add_argument("--base", dest="base_ref")
+    p_run.add_argument("--max-minutes", type=int)
+    p_run.add_argument("--skip-doctor", action="store_true")
+    p_run.add_argument("--json", action="store_true")
+
+    p_res = sub.add_parser("resume", help="Resume a paused or failed run")
+    p_res.add_argument("--run-id", required=True)
+    p_res.add_argument("--cwd", default=os.getcwd())
+    p_res.add_argument("--json", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Run preflight diagnostics")
+    p_doc.add_argument("--cwd", default=os.getcwd())
+    p_doc.add_argument("--local-only", action="store_true")
+    p_doc.add_argument("--no-pr", action="store_true")
+    p_doc.add_argument("--json", action="store_true")
+
+    p_st = sub.add_parser("status", help="Show server, lock, and recent run status")
+    p_st.add_argument("--json", action="store_true")
+
+    p_cln = sub.add_parser("clean", help="Clean old qwen-team worktrees and runs")
+    p_cln.add_argument("--cwd", default=os.getcwd())
+    p_cln.add_argument("--older-than", default="7d")
+    p_cln.add_argument("--keep", type=int, default=10)
+
+    p_q = sub.add_parser("queue", help="Run sequential batch tasks from a JSONL file")
+    p_q.add_argument("queue_file")
+    p_q.add_argument("--cwd", default=os.getcwd())
+    p_q.add_argument("--local-only", action="store_true")
+    p_q.add_argument("--no-pr", action="store_true")
+
+    args = parser.parse_args()
+    if args.cmd == "doctor":
+        res = run_doctor(args.cwd, local_only=args.local_only, no_pr=args.no_pr)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"qwen-team doctor: {'PASS' if res['ok'] else 'FAIL'}")
+            for e in res["errors"]:
+                print(f"  [ERROR] {e}")
+            for w in res["warnings"]:
+                print(f"  [WARN]  {w}")
+            gpu = res["checks"].get("gpu") or {}
+            print(f"  VRAM effective_free={gpu.get('effective_free_mib')} MiB (managed={gpu.get('qwen_managed_vram_mib')} MiB)")
+            rt = res["checks"].get("runtime") or {}
+            print(f"  Runtime llama_swap={rt.get('llama_swap_running')} running_models={rt.get('llama_swap_running_models')}")
+            print(f"  Models installed={res['checks'].get('models')}")
+        sys.exit(0 if res["ok"] else 1)
+
+    if args.cmd == "status":
+        recent = []
+        if RECENT_RUNS_PATH.exists():
+            try:
+                recent = json.loads(RECENT_RUNS_PATH.read_text(encoding="utf-8"))[:10]
+            except Exception:
+                pass
+        out = {
+            "server": qwen_agent.get_status(),
+            "gpu_lock": qwen_agent.inspect_gpu_lock(),
+            "stop_latch": STOP_LATCH_PATH.exists(),
+            "recent_runs": recent,
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+
+    if args.cmd == "run":
+        res = run_pipeline(
+            task=args.prompt,
+            workspace_dir=args.cwd,
+            local_only=args.local_only,
+            start_codex=args.start_codex,
+            no_pr=args.no_pr,
+            use_worktree=not args.no_worktree,
+            base_ref=args.base_ref,
+            max_minutes=args.max_minutes,
+            skip_doctor=args.skip_doctor,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        sys.exit(0 if res.get("status") in ("completed", "held") else 1)
+
+    if args.cmd == "resume":
+        res = resume_pipeline(workspace_dir=args.cwd, run_id=args.run_id)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        sys.exit(0 if res.get("status") in ("completed", "held") else 1)
+
+    if args.cmd == "clean":
+        res = clean_runs(args.cwd, older_than_days=_parse_duration_days(args.older_than), keep=args.keep)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+
+    if args.cmd == "queue":
+        res = run_queue(args.queue_file, args.cwd, local_only=args.local_only, no_pr=args.no_pr)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+
+    parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

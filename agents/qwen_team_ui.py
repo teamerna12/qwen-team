@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""
+qwen_team_ui.py - Hardened local Web Dashboard for qwen-team (default: 127.0.0.1:8088).
+
+Security controls:
+  - Binds 127.0.0.1 by default (Windows Firewall is disabled on this host).
+  - Generates a 32-byte random ui_token on startup (or uses --token).
+  - Enforces Host header check on all requests, and Origin + Content-Type: application/json
+    + X-Qwen-Token / Bearer auth (hmac.compare_digest) on all POST / DELETE requests.
+  - Rejects UNC paths (\\... / //...) in all query and body parameters.
+  - GET /api/status is strictly lightweight & read-only (5s-cached VRAM, never calls gh auth).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qwen_agent  # noqa: E402
+import qwen_team  # noqa: E402
+
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>qwen-team Dashboard</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:14px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
+  h1 { margin:0; font-size:18px; letter-spacing:0.3px; }
+  main { padding:18px 20px; max-width:1260px; margin:0 auto; display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+  .full { grid-column:1 / -1; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:8px; }
+  label { font-size:12px; color:var(--muted); display:block; margin-top:8px; }
+  input, textarea { width:100%; background:#0b1220; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px; font-family:inherit; }
+  button { background:var(--accent); color:#082f49; border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
+  button.danger { background:var(--err); color:#fff; }
+  button.secondary { background:#334155; color:var(--text); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#334155; }
+  .pill.ok { background:#14532d; color:#86efac; }
+  .pill.err { background:#7f1d1d; color:#fca5a5; }
+  .pill.warn { background:#78350f; color:#fcd34d; }
+  pre { background:#0b1220; padding:10px; border-radius:6px; overflow:auto; max-height:280px; font-size:12px; border:1px solid var(--border); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>qwen-team Local Control Panel</h1>
+  <div class="row" style="margin:0">
+    <span id="stopBadge" class="pill">STOP: OFF</span>
+    <button class="danger" onclick="setStop(true)">Emergency STOP</button>
+    <button class="secondary" onclick="setStop(false)">Clear STOP</button>
+  </div>
+</header>
+<main>
+  <section class="card">
+    <h3 style="margin:0 0 8px 0">Runtime &amp; GPU Status</h3>
+    <div id="statusBox" style="font-size:13px;color:var(--muted)">Loading...</div>
+    <div class="row">
+      <button class="secondary" onclick="runDoctor()">Run Preflight Doctor</button>
+    </div>
+    <pre id="doctorOut" style="display:none;margin-top:10px"></pre>
+  </section>
+
+  <section class="card">
+    <h3 style="margin:0 0 8px 0">Launch New Run</h3>
+    <label>Repository Path (local path only)</label>
+    <input id="cwdInput" value="C:\\Qwen" />
+    <label>Task Prompt</label>
+    <textarea id="taskInput" rows="3" placeholder="Describe the feature or bug fix..."></textarea>
+    <div class="row">
+      <label style="margin:0"><input type="checkbox" id="noPrChk" style="width:auto" /> --no-pr</label>
+      <label style="margin:0"><input type="checkbox" id="localOnlyChk" style="width:auto" /> --local-only</label>
+      <button onclick="launchRun()">Start Pipeline</button>
+    </div>
+    <div id="launchMsg" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>
+  </section>
+
+  <section class="card full">
+    <h3 style="margin:0 0 8px 0">Recent Runs</h3>
+    <table>
+      <thead><tr><th>Run ID</th><th>Status</th><th>Stage</th><th>Branch</th><th>Task</th><th>Actions</th></tr></thead>
+      <tbody id="runsBody"><tr><td colspan="6" style="color:var(--muted)">No runs yet</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card full" id="detailCard" style="display:none">
+    <h3 style="margin:0 0 8px 0">Run Detail: <span id="detailTitle"></span></h3>
+    <pre id="detailOut"></pre>
+  </section>
+</main>
+<script>
+const QWEN_TOKEN = __QWEN_TOKEN_JSON__;
+async function api(method, path, body) {
+  const opts = { method, headers: { 'X-Qwen-Token': QWEN_TOKEN } };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  const txt = await r.text();
+  let data = {};
+  try { data = JSON.parse(txt); } catch { data = { raw: txt }; }
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+async function pollStatus() {
+  try {
+    const s = await api('GET', '/api/status');
+    const v = s.vram || {};
+    const swap = s.llama_swap_running ? ('RUNNING (' + (s.running_models || []).join(', ') + ')') : 'STOPPED';
+    const lock = s.gpu_lock && s.gpu_lock.locked ? ('LOCKED by ' + s.gpu_lock.run_id + ' (PID ' + s.gpu_lock.pid + ')') : 'FREE';
+    document.getElementById('statusBox').innerHTML =
+      `<div>GPU: <b>${v.gpu || 'n/a'}</b> — ${v.used_mib || 0} / ${v.total_mib || 0} MiB (free ${v.free_mib || 0} MiB)</div>` +
+      `<div>llama-swap: <b>${swap}</b></div>` +
+      `<div>GPU Lock: <b>${lock}</b></div>`;
+    const sb = document.getElementById('stopBadge');
+    sb.textContent = s.stop_latch ? 'STOP: ACTIVE' : 'STOP: OFF';
+    sb.className = 'pill ' + (s.stop_latch ? 'err' : 'ok');
+
+    const tbody = document.getElementById('runsBody');
+    const runs = s.recent_runs || [];
+    if (!runs.length) {
+      tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No runs yet</td></tr>';
+    } else {
+      tbody.innerHTML = runs.map(r => `<tr>
+        <td><code>${r.run_id || ''}</code></td>
+        <td><span class="pill ${r.status==='completed'?'ok':(r.status==='held'||r.status==='paused'?'warn':'')}">${r.status || ''}</span></td>
+        <td>${r.stage || ''}</td>
+        <td><code>${r.branch || ''}</code></td>
+        <td>${(r.task || '').replace(/</g,'&lt;')}</td>
+        <td>
+          <button class="secondary" onclick="inspectRun('${r.run_id}','${(r.repo_dir||'').replace(/\\\\/g,'\\\\\\\\')}')">Inspect</button>
+          <button class="secondary" onclick="resumeRun('${r.run_id}','${(r.repo_dir||'').replace(/\\\\/g,'\\\\\\\\')}')">Resume</button>
+        </td>
+      </tr>`).join('');
+    }
+  } catch (e) {
+    document.getElementById('statusBox').textContent = 'Status error: ' + e.message;
+  }
+}
+async function setStop(active) {
+  try {
+    await api(active ? 'POST' : 'DELETE', '/api/stop', {});
+    pollStatus();
+  } catch (e) { alert(e.message); }
+}
+async function runDoctor() {
+  const cwd = document.getElementById('cwdInput').value.trim();
+  const out = document.getElementById('doctorOut');
+  out.style.display = 'block';
+  out.textContent = 'Running doctor...';
+  try {
+    const res = await api('POST', '/api/doctor', { cwd });
+    out.textContent = JSON.stringify(res, null, 2);
+  } catch (e) { out.textContent = 'Error: ' + e.message; }
+}
+async function launchRun() {
+  const cwd = document.getElementById('cwdInput').value.trim();
+  const task = document.getElementById('taskInput').value.trim();
+  const no_pr = document.getElementById('noPrChk').checked;
+  const local_only = document.getElementById('localOnlyChk').checked;
+  const msg = document.getElementById('launchMsg');
+  try {
+    const res = await api('POST', '/api/runs', { cwd, task, no_pr, local_only });
+    msg.textContent = 'Started run ' + res.run_id + ' (PID ' + res.pid + ')';
+    pollStatus();
+  } catch (e) { msg.textContent = 'Error: ' + e.message; }
+}
+async function inspectRun(runId, cwd) {
+  document.getElementById('detailCard').style.display = 'block';
+  document.getElementById('detailTitle').textContent = runId;
+  try {
+    const res = await api('GET', '/api/runs/' + encodeURIComponent(runId) + '?cwd=' + encodeURIComponent(cwd));
+    document.getElementById('detailOut').textContent = JSON.stringify(res, null, 2);
+  } catch (e) { document.getElementById('detailOut').textContent = 'Error: ' + e.message; }
+}
+async function resumeRun(runId, cwd) {
+  try {
+    const res = await api('POST', '/api/runs/' + encodeURIComponent(runId) + '/resume', { cwd });
+    alert('Resumed ' + runId + ' (PID ' + res.pid + ')');
+    pollStatus();
+  } catch (e) { alert(e.message); }
+}
+pollStatus();
+setInterval(pollStatus, 3000);
+</script>
+</body>
+</html>
+"""
+
+
+class QwenTeamUIServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        ui_token: str,
+        base_url: str = qwen_agent.DEFAULT_BASE_URL,
+        lock_path: Path = qwen_team.GPU_LOCK_PATH,
+        stop_latch_path: Path = qwen_team.STOP_LATCH_PATH,
+        recent_runs_path: Path = qwen_team.RECENT_RUNS_PATH,
+    ):
+        self.bound_host = server_address[0]
+        self.ui_token = ui_token
+        self.base_url = base_url
+        self.lock_path = lock_path
+        self.stop_latch_path = stop_latch_path
+        self.recent_runs_path = recent_runs_path
+        self.launch_lock = threading.Lock()
+        self.active_proc: subprocess.Popen[Any] | None = None
+        self._vram_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        super().__init__(server_address, QwenTeamUIHandler)
+
+    def get_cached_vram(self) -> dict[str, Any]:
+        now = time.monotonic()
+        ts, val = self._vram_cache
+        if now - ts < 5.0 and val:
+            return val
+        fresh = qwen_agent._query_gpu_vram()
+        self._vram_cache = (now, fresh)
+        return fresh
+
+
+class QwenTeamUIHandler(BaseHTTPRequestHandler):
+    server: QwenTeamUIServer
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _allowed_hosts(self) -> set[str]:
+        port = self.server.server_address[1]
+        host = self.server.bound_host
+        hosts = {f"{host}:{port}"}
+        if host == "127.0.0.1":
+            hosts.add(f"localhost:{port}")
+        return hosts
+
+    def _allowed_origins(self) -> set[str]:
+        return {f"http://{h}" for h in self._allowed_hosts()}
+
+    def _send_json(self, code: int, obj: Any) -> None:
+        raw = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_html(self, code: int, html: str) -> None:
+        raw = html.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _check_host_header(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in {h.lower() for h in self._allowed_hosts()}:
+            self._send_json(403, {"error": f"Forbidden Host header: {host}"})
+            return False
+        return True
+
+    def _check_mutation_security(self) -> tuple[bool, dict[str, Any]]:
+        if not self._check_host_header():
+            return False, {}
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and origin.lower() not in {o.lower() for o in self._allowed_origins()}:
+            self._send_json(403, {"error": f"Forbidden Origin: {origin}"})
+            return False, {}
+
+        token = (self.headers.get("X-Qwen-Token") or "").strip()
+        if not token:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+        if not token or not hmac.compare_digest(token, self.server.ui_token):
+            self._send_json(403, {"error": "Invalid or missing X-Qwen-Token"})
+            return False, {}
+
+        ctype = (self.headers.get("Content-Type") or "").strip().lower()
+        if not ctype.startswith("application/json"):
+            self._send_json(415, {"error": "Content-Type must be application/json"})
+            return False, {}
+
+        length = int(self.headers.get("Content-Length") or "0")
+        body_raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            body = json.loads(body_raw.decode("utf-8") or "{}")
+            if not isinstance(body, dict):
+                raise ValueError("JSON body must be an object")
+        except Exception as exc:
+            self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
+            return False, {}
+
+        for k, v in body.items():
+            if isinstance(v, str) and qwen_agent.is_unc_path(v):
+                self._send_json(400, {"error": f"UNC path blocked in field '{k}'"})
+                return False, {}
+
+        return True, body
+
+    def _is_busy(self) -> bool:
+        if self.server.active_proc is not None and self.server.active_proc.poll() is None:
+            return True
+        lock_info = qwen_agent.inspect_gpu_lock(self.server.lock_path)
+        return bool(lock_info.get("locked"))
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._check_host_header():
+            return
+
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        for k, vals in qs.items():
+            for v in vals:
+                if qwen_agent.is_unc_path(v):
+                    self._send_json(400, {"error": f"UNC path blocked in query param '{k}'"})
+                    return
+
+        if parsed.path == "/":
+            html = DASHBOARD_HTML.replace("__QWEN_TOKEN_JSON__", json.dumps(self.server.ui_token))
+            self._send_html(200, html)
+            return
+
+        if parsed.path == "/api/status":
+            swap_models = qwen_agent.get_llama_swap_running_models(self.server.base_url, timeout=1)
+            recent: list[dict[str, Any]] = []
+            if self.server.recent_runs_path.exists():
+                try:
+                    loaded = json.loads(self.server.recent_runs_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        recent = loaded[:20]
+                except Exception:
+                    pass
+            self._send_json(
+                200,
+                {
+                    "vram": self.server.get_cached_vram(),
+                    "llama_swap_running": swap_models is not None,
+                    "running_models": swap_models or [],
+                    "gpu_lock": qwen_agent.inspect_gpu_lock(self.server.lock_path),
+                    "stop_latch": self.server.stop_latch_path.exists(),
+                    "recent_runs": recent,
+                },
+            )
+            return
+
+        if parsed.path.startswith("/api/runs/"):
+            run_id = urllib.parse.unquote(parsed.path[len("/api/runs/") :]).strip("/")
+            if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
+                self._send_json(400, {"error": "Invalid run_id"})
+                return
+            cwd = (qs.get("cwd") or [""])[0].strip()
+            if not cwd:
+                self._send_json(400, {"error": "Missing cwd query parameter"})
+                return
+            run_dir = Path(cwd).resolve() / ".qwen-team" / "runs" / run_id
+            if not run_dir.exists():
+                self._send_json(404, {"error": f"Run not found: {run_id}"})
+                return
+            detail: dict[str, Any] = {"run_id": run_id, "run_dir": str(run_dir)}
+            for name in ("state.json", "plan.json", "review.json", "codex_result.json"):
+                p = run_dir / name
+                if p.exists():
+                    try:
+                        detail[name[:-5]] = json.loads(p.read_text(encoding="utf-8"))
+                    except Exception:
+                        pass
+            pr_body = run_dir / "pr_body.md"
+            if pr_body.exists():
+                detail["pr_body"] = pr_body.read_text(encoding="utf-8", errors="replace")
+            audit = run_dir / "audit.jsonl"
+            if audit.exists():
+                lines = audit.read_text(encoding="utf-8", errors="replace").splitlines()[-50:]
+                detail["audit_tail"] = [json.loads(x) for x in lines if x.strip()]
+            diffs = sorted(p.name for p in run_dir.glob("*.diff"))
+            detail["diffs"] = diffs
+            self._send_json(200, detail)
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        ok, body = self._check_mutation_security()
+        if not ok:
+            return
+        parsed = urllib.parse.urlparse(self.path)
+
+        if parsed.path == "/api/stop":
+            qwen_team.atomic_write_text(self.server.stop_latch_path, f"STOP set via UI at {qwen_team._utc_now()}\n")
+            self._send_json(200, {"stop_latch": True})
+            return
+
+        if parsed.path == "/api/doctor":
+            cwd = str(body.get("cwd") or "").strip()
+            if not cwd:
+                self._send_json(400, {"error": "Missing cwd"})
+                return
+            res = qwen_team.run_doctor(
+                cwd,
+                check_remote=not bool(body.get("no_pr", False)),
+                read_only_lock=True,
+                base_url=self.server.base_url,
+                local_only=bool(body.get("local_only", False)),
+                no_pr=bool(body.get("no_pr", False)),
+                lock_path=self.server.lock_path,
+            )
+            self._send_json(200, res)
+            return
+
+        if parsed.path == "/api/runs":
+            cwd = str(body.get("cwd") or "").strip()
+            task = str(body.get("task") or "").strip()
+            if not cwd or not task:
+                self._send_json(400, {"error": "Both cwd and task are required"})
+                return
+            with self.server.launch_lock:
+                if self._is_busy():
+                    self._send_json(409, {"error": "GPU or pipeline is currently busy"})
+                    return
+                py = qwen_team.resolve_python_exe()
+                rid = time.strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
+                cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "run", "-p", task, "--cwd", cwd]
+                if body.get("local_only"):
+                    cmd.append("--local-only")
+                if body.get("no_pr"):
+                    cmd.append("--no-pr")
+                if body.get("start_codex"):
+                    cmd.append("--start-codex")
+                if body.get("no_worktree"):
+                    cmd.append("--no-worktree")
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                self.server.active_proc = proc
+                self._send_json(202, {"run_id": rid, "pid": proc.pid, "status": "launched"})
+            return
+
+        if parsed.path.startswith("/api/runs/") and parsed.path.endswith("/resume"):
+            run_id = urllib.parse.unquote(parsed.path[len("/api/runs/") : -len("/resume")]).strip("/")
+            cwd = str(body.get("cwd") or "").strip()
+            if not run_id or not cwd:
+                self._send_json(400, {"error": "run_id and cwd are required"})
+                return
+            with self.server.launch_lock:
+                if self._is_busy():
+                    self._send_json(409, {"error": "GPU or pipeline is currently busy"})
+                    return
+                py = qwen_team.resolve_python_exe()
+                cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "resume", "--run-id", run_id, "--cwd", cwd]
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                self.server.active_proc = proc
+                self._send_json(202, {"run_id": run_id, "pid": proc.pid, "status": "resumed"})
+            return
+
+        if parsed.path == "/api/queue":
+            cwd = str(body.get("cwd") or "").strip()
+            queue_file = str(body.get("queue_file") or "").strip()
+            if not cwd or not queue_file:
+                self._send_json(400, {"error": "cwd and queue_file are required"})
+                return
+            with self.server.launch_lock:
+                if self._is_busy():
+                    self._send_json(409, {"error": "GPU or pipeline is currently busy"})
+                    return
+                py = qwen_team.resolve_python_exe()
+                cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "queue", queue_file, "--cwd", cwd]
+                if body.get("local_only"):
+                    cmd.append("--local-only")
+                if body.get("no_pr"):
+                    cmd.append("--no-pr")
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                self.server.active_proc = proc
+                self._send_json(202, {"pid": proc.pid, "status": "queue_launched"})
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        ok, _ = self._check_mutation_security()
+        if not ok:
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/stop":
+            try:
+                self.server.stop_latch_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._send_json(200, {"stop_latch": False})
+            return
+        self._send_json(404, {"error": "Not found"})
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8088,
+    token: str | None = None,
+    base_url: str = qwen_agent.DEFAULT_BASE_URL,
+    lock_path: Path = qwen_team.GPU_LOCK_PATH,
+    stop_latch_path: Path = qwen_team.STOP_LATCH_PATH,
+    recent_runs_path: Path = qwen_team.RECENT_RUNS_PATH,
+) -> QwenTeamUIServer:
+    ui_token = token or secrets.token_hex(32)
+    return QwenTeamUIServer(
+        (host, port),
+        ui_token=ui_token,
+        base_url=base_url,
+        lock_path=lock_path,
+        stop_latch_path=stop_latch_path,
+        recent_runs_path=recent_runs_path,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Hardened local Web UI for qwen-team")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8088)
+    parser.add_argument("--token", default=None)
+    parser.add_argument("--open", action="store_true", dest="open_browser")
+    args = parser.parse_args()
+
+    srv = create_server(host=args.host, port=args.port, token=args.token)
+    actual_port = srv.server_address[1]
+    url = f"http://{args.host}:{actual_port}/"
+    print(f"qwen-team Web UI listening on {url}")
+    print(f"UI Token: {srv.ui_token}")
+    if args.open_browser:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

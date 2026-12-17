@@ -1,0 +1,93 @@
+{
+  "version": 2,
+  "escalation_policy": {
+    "max_code_attempts_per_plan": 2,
+    "max_replan": 1,
+    "max_review_revisions": 1,
+    "max_codex_calls": 1,
+    "max_context_tokens": 48000,
+    "max_context_disk_bytes_for_model_override": 122880,
+    "max_minutes": 45,
+    "codex_timeout_seconds": 900,
+    "command_timeout_seconds": 120,
+    "prewarm_timeout_seconds": 300
+  },
+  "blast_radius": {
+    "max_diff_lines": 2000,
+    "max_deleted_files": 5
+  },
+  "protected_branches": [
+    "main",
+    "master",
+    "develop",
+    "release/*"
+  ],
+  "test_file_globs": [
+    "**/test_*",
+    "**/*_test.*",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/tests/**"
+  ],
+  "shell_allowlist": [
+    "pytest",
+    "python -m pytest",
+    "python -m unittest",
+    "python -m py_compile",
+    "py -m pytest",
+    "py -m unittest",
+    "pip list",
+    "pip show",
+    "node --check",
+    "npm test",
+    "npm run test",
+    "npm run lint",
+    "npm run build",
+    "npx vitest",
+    "npx jest",
+    "npx tsc",
+    "npx eslint",
+    "git status",
+    "git diff",
+    "git log",
+    "git show",
+    "go test",
+    "cargo test",
+    "cargo check",
+    "dotnet test",
+    "dotnet build",
+    "ruff",
+    "mypy"
+  ],
+  "shell_blocklist_regexes": [
+    "\\b(Invoke-WebRequest|iwr|Invoke-RestMethod|irm|curl|wget|iex|Invoke-Expression|Start-Process)\\b",
+    "\\b(reg\\s|sc\\.exe|schtasks|netsh)\\b",
+    "\\bnpm\\s+publish\\b",
+    "\\bgh\\s+pr\\s+merge\\b",
+    "\\bgit\\s+(push|reset\\s+--hard|clean\\s+-fdx?|rebase|merge|checkout\\s+--)\\b",
+    "\\brm\\s+-rf\\b",
+    "\\bRemove-Item\\b.*-Recurse",
+    "\\b(format-volume|clear-disk|shutdown|restart-computer)\\b",
+    "(\\.ssh|\\.aws|\\.codex|\\.gemini|\\.env|gateway\\.key)"
+  ],
+  "secret_filename_regexes": [
+    "(^|[\\\\/])\\.env($|\\.)",
+    "\\.(pem|key|pfx|p12|kdbx|jks)$",
+    "(^|[\\\\/])id_(rsa|ed25519|ecdsa)",
+    "(^|[\\\\/])(\\.npmrc|\\.pypirc|\\.netrc|\\.git-credentials|gateway\\.key|auth\\.json|token\\.json)$",
+    "(^|[\\\\/])\\.git([\\\\/]|$)"
+  ],
+  "secret_content_regexes": [
+    "sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}",
+    "gh[pousr]_[A-Za-z0-9]{30,}",
+    "github_pat_[A-Za-z0-9_]{30,}",
+    "glpat-[A-Za-z0-9_-]{20,}",
+    "hf_[A-Za-z0-9]{25,}",
+    "AIza[0-9A-Za-z_-]{35}",
+    "AKIA[0-9A-Z]{16}",
+    "eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}",
+    "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+    "(?i)(?:AccountKey|SharedAccessSignature|password|pwd|api[_-]?key|client[_-]?secret)\\s*[:=]\\s*['\"]?[^\\s'\";]{8,}",
+    "://[^/\\s:@]+:[^/\\s@]+@"
+  ]
+}

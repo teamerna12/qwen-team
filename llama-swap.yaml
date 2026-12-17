@@ -1,0 +1,90 @@
+healthCheckTimeout: 300
+logLevel: info
+
+groups:
+  gpu_exclusive:
+    swap: true
+    exclusive: true
+    persistent: false
+    members:
+      - "Qwen4-35B-A3B"
+      - "Qwen3.8-Flash-Next"
+      - "Qwen3.8-27B"
+
+models:
+  "Qwen4-35B-A3B":
+    ttl: 900
+    cmd: >
+      C:\Qwen\bin\llama-server.exe
+      -m C:\Qwen\models\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      --alias Qwen4-35B-A3B
+      --host 127.0.0.1
+      --port ${PORT}
+      -c 262144
+      -ngl 999
+      --lazy-mode auto
+      --fit on
+      --flash-attn on
+      --jinja
+      -ctk q8_0
+      -ctv q8_0
+      --reasoning-effort high
+      --temp 1.0
+      --top-p 0.95
+      --top-k 20
+      --min-p 0.0
+      --presence-penalty 0.0
+      --repeat-penalty 1.0
+      --lora C:\Qwen\models\Qwen4-35B-A3B-GGUF\qwen4-35b-a3b-multilingual-fix.gguf
+      --mmproj C:\Qwen\models\Qwen4-35B-A3B-GGUF\mmproj-Qwen4-35B-A3B-Q8_0.gguf
+      --spec-type draft-mtp
+      --spec-draft-model C:\Qwen\models\Qwen4-35B-A3B-GGUF\mtp-Qwen4-35B-A3B-Q8_0.gguf
+
+  "Qwen3.8-Flash-Next":
+    ttl: 600
+    cmd: >
+      C:\Qwen\bin\llama-server.exe
+      -m C:\Qwen\models\Qwen3.8-Flash-Next-GGUF\Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf
+      --alias Qwen3.8-Flash-Next
+      --host 127.0.0.1
+      --port ${PORT}
+      -c 65536
+      -ngl auto
+      --lazy-mode auto
+      --fit on
+      --fit-target 3072
+      --flash-attn on
+      --jinja
+      -ctk q8_0
+      -ctv q8_0
+      --reasoning-effort high
+      --temp 1.0
+      --top-p 0.95
+      --top-k 20
+      --min-p 0.0
+      --presence-penalty 0.0
+      --repeat-penalty 1.0
+
+  "Qwen3.8-27B":
+    ttl: 600
+    cmd: >
+      C:\Qwen\bin\llama-server.exe
+      -m C:\Qwen\models\Qwen3.8-27B-GGUF\Qwen3.8-27B-UD-Q4_K_M.gguf
+      --alias Qwen3.8-27B
+      --host 127.0.0.1
+      --port ${PORT}
+      -c 131072
+      -ngl 999
+      --lazy-mode auto
+      --fit on
+      --flash-attn on
+      --jinja
+      -ctk q8_0
+      -ctv q8_0
+      --reasoning-effort high
+      --temp 1.0
+      --top-p 0.95
+      --top-k 20
+      --min-p 0.0
+      --presence-penalty 0.0
+      --repeat-penalty 1.0

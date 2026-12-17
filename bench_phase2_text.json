@@ -1,0 +1,106 @@
+{
+  "q38_off": [
+    {
+      "id": "thai_reasoning",
+      "ok": false,
+      "note": "ST30=True, 15s=True, 1440=False, miss_target=True",
+      "wall_s": 23.12,
+      "gen_tps": 68.4,
+      "gen_tok": 766
+    },
+    {
+      "id": "ot_messy_ocr",
+      "ok": true,
+      "note": "brand=MITSUBISHI ELECTRIC, model=MELSEC iQ-R R08CPU, sn=24091844210042-B, ip=192.168.3.39",
+      "wall_s": 1.23,
+      "gen_tps": 91.0,
+      "gen_tok": 86
+    },
+    {
+      "id": "thai_policy_qa",
+      "ok": true,
+      "note": "sum_4.85M_excl_deleted=True, no_approver_hallucination=True",
+      "wall_s": 0.55,
+      "gen_tps": 74.6,
+      "gen_tok": 21
+    }
+  ],
+  "q38_on": [
+    {
+      "id": "thai_reasoning",
+      "ok": true,
+      "note": "ST30=True, 15s=True, 1440=True, miss_target=True",
+      "wall_s": 15.97,
+      "gen_tps": 74.5,
+      "gen_tok": 1168
+    },
+    {
+      "id": "ot_messy_ocr",
+      "ok": true,
+      "note": "brand=MITSUBISHI ELECTRIC, model=MELSEC iQ-R R08CPU, sn=24091844210042-B, ip=192.168.3.39",
+      "wall_s": 4.28,
+      "gen_tps": 77.3,
+      "gen_tok": 315
+    },
+    {
+      "id": "thai_policy_qa",
+      "ok": true,
+      "note": "sum_4.85M_excl_deleted=True, no_approver_hallucination=True",
+      "wall_s": 6.17,
+      "gen_tps": 72.0,
+      "gen_tok": 432
+    }
+  ],
+  "q4_off": [
+    {
+      "id": "thai_reasoning",
+      "ok": true,
+      "note": "ST30=True, 15s=True, 1440=True, miss_target=True",
+      "wall_s": 7.19,
+      "gen_tps": 110.5,
+      "gen_tok": 757
+    },
+    {
+      "id": "ot_messy_ocr",
+      "ok": true,
+      "note": "brand=Mitsubishi Electric, model=MELSEC iQ-R R08CPU, sn=24091844210042-B, ip=192.168.3.39",
+      "wall_s": 1.05,
+      "gen_tps": 106.0,
+      "gen_tok": 88
+    },
+    {
+      "id": "thai_policy_qa",
+      "ok": true,
+      "note": "sum_4.85M_excl_deleted=True, no_approver_hallucination=True",
+      "wall_s": 0.89,
+      "gen_tps": 102.9,
+      "gen_tok": 69
+    }
+  ],
+  "q4_low": [
+    {
+      "id": "thai_reasoning",
+      "ok": true,
+      "note": "ST30=True, 15s=True, 1440=True, miss_target=True",
+      "wall_s": 11.78,
+      "gen_tps": 120.2,
+      "gen_tok": 1347
+    },
+    {
+      "id": "ot_messy_ocr",
+      "ok": true,
+      "note": "brand=Mitsubishi Electric, model=MELSEC iQ-R R08CPU, sn=24091844210042-B, ip=192.168.3.39",
+      "wall_s": 1.89,
+      "gen_tps": 107.9,
+      "gen_tok": 184
+    },
+    {
+      "id": "thai_policy_qa",
+      "ok": true,
+      "note": "sum_4.85M_excl_deleted=True, no_approver_hallucination=True",
+      "wall_s": 0.72,
+      "gen_tps": 104.2,
+      "gen_tok": 56
+    }
+  ]
+}
