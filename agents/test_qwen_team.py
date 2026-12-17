@@ -63,7 +63,8 @@ def _no_proxy_request(
         with opener.open(req, timeout=5) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", errors="replace")
+        with exc:
+            return exc.code, exc.read().decode("utf-8", errors="replace")
 
 
 class TestQwenTeamPipeline(unittest.TestCase):
@@ -868,11 +869,17 @@ class TestModelRoutingAndLlamaSwap(unittest.TestCase):
             mock.patch.object(qwen_team, "_detect_plim_contender", return_value={"active": False, "ollama_port_11434": False, "supervisor_detected": False}),
             mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
             mock.patch.object(qwen_team, "STOP_LATCH_PATH", self.tmp / "NO_STOP"),
-            mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": True}),
+            mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": True}) as check_sandbox,
         ):
-            doc = qwen_team.run_doctor(repo, check_remote=False, no_pr=True, local_only=True, lock_path=self.tmp / "no.lock")
+            policy = {"sandbox": {"runner": "docker", "docker_image": "local-test:approved"}}
+            doc = qwen_team.run_doctor(repo, check_remote=False, lock_path=self.tmp / "no.lock", policy=policy)
+            check_sandbox.assert_called_once_with(policy["sandbox"])
+            check_sandbox.return_value = {"ok": False, "error": "approved image not available locally"}
+            blocked = qwen_team.run_doctor(repo, check_remote=False, lock_path=self.tmp / "no.lock", policy=policy)
         self.assertTrue(doc["ok"], msg=f"Errors: {doc['errors']}")
         self.assertEqual(doc["checks"]["gpu"]["effective_free_mib"], 32000)
+        self.assertFalse(blocked["ok"])
+        self.assertIn("approved image not available locally", blocked["errors"])
 
 
 class TestSecurityAndContainmentGuards(unittest.TestCase):
@@ -904,7 +911,10 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
             ok, _ = qwen_agent.validate_shell_command(bad, shell_allowlist=allow)
             self.assertFalse(ok, msg=f"Should have blocked: {bad}")
 
-        for good in ("pytest -q", "python -m unittest discover", r"C:\actions-runner\python\python.exe -m py_compile a.py"):
+        good_commands = ["pytest -q", "python -m unittest discover"]
+        if os.name == "nt":
+            good_commands.append(r"C:\actions-runner\python\python.exe -m py_compile a.py")
+        for good in good_commands:
             ok, reason = qwen_agent.validate_shell_command(good, shell_allowlist=allow)
             self.assertTrue(ok, msg=f"Should have allowed '{good}': {reason}")
 
@@ -1007,6 +1017,24 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
                     )
                 self.assertFalse(qwen_agent.check_docker_sandbox(config)["ok"])
                 spawn.assert_not_called()
+
+    def test_docker_preflight_checks_linux_engine_and_local_image_without_pull(self) -> None:
+        config = {"runner": "docker", "docker_image": "local-test:approved"}
+        linux = {"exit_code": 0, "stdout": "linux"}
+        with mock.patch.object(qwen_agent, "_run_process_tree", side_effect=[linux, linux]) as run:
+            self.assertTrue(qwen_agent.check_docker_sandbox(config)["ok"])
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                ["docker", "info", "--format", "{{.OSType}}"],
+                ["docker", "image", "inspect", "--format", "{{.Os}}", config["docker_image"]],
+            ],
+        )
+        with mock.patch.object(qwen_agent, "_run_process_tree", return_value={"exit_code": 0, "stdout": "windows"}) as run:
+            self.assertFalse(qwen_agent.check_docker_sandbox(config)["ok"])
+            run.assert_called_once()
+        with mock.patch.object(qwen_agent, "_run_process_tree", side_effect=[linux, {"exit_code": 1, "stdout": ""}]):
+            self.assertIn("not available locally", qwen_agent.check_docker_sandbox(config)["error"])
 
     def test_docker_timeout_removes_container_not_just_the_client(self) -> None:
         import io
@@ -1117,6 +1145,7 @@ class TestWebUISecurity(unittest.TestCase):
         self.lock_path = self.tmp / ".gpu.lock"
         self.stop_path = self.tmp / "STOP"
         self.recent_path = self.tmp / ".recent.json"
+        self.policy_path = self.tmp / "policy.json"
         self.token = "test-secret-token-123456"
         self.srv = qwen_team_ui.create_server(
             host="127.0.0.1",
@@ -1125,6 +1154,7 @@ class TestWebUISecurity(unittest.TestCase):
             lock_path=self.lock_path,
             stop_latch_path=self.stop_path,
             recent_runs_path=self.recent_path,
+            policy_path=self.policy_path,
         )
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
@@ -1276,6 +1306,63 @@ class TestWebUISecurity(unittest.TestCase):
         self.assertEqual(items[0]["run_id"], resp["run_id"])
         self.assertEqual(items[0]["status"], "failed")
         self.assertIn("not a git repository", items[0]["error"])
+
+    def test_ui_configures_only_a_ready_local_docker_image(self) -> None:
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        endpoint = f"{self.base}/api/sandbox"
+
+        code, html = _no_proxy_request(f"{self.base}/")
+        self.assertEqual(code, 200)
+        self.assertIn('id="sandboxImage"', html)
+        self.assertNotIn('id="btnSandboxOs"', html)
+
+        for runner, image in (("os", "local-test:approved"), ("podman", ""), ("docker", ""), ("docker", ["bad"])):
+            with self.subTest(runner=runner, image=image):
+                code, _ = _no_proxy_request(
+                    endpoint, method="POST", headers=headers, body={"runner": runner, "docker_image": image},
+                )
+                self.assertEqual(code, 400)
+        self.assertFalse(self.policy_path.exists())
+
+        req = {"runner": "docker", "docker_image": "local-test:approved"}
+        code, _ = _no_proxy_request(endpoint, method="POST", body=req)
+        self.assertEqual(code, 403)
+        self.assertFalse(self.policy_path.exists())
+
+        with mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": True}) as check:
+            code, body = _no_proxy_request(endpoint, method="POST", headers=headers, body=req)
+        self.assertEqual(code, 200)
+        sandbox = json.loads(body)["sandbox"]
+        self.assertEqual(sandbox["runner"], "docker")
+        self.assertEqual(sandbox["docker_image"], "local-test:approved")
+        check.assert_called_once_with(sandbox)
+        self.assertEqual(json.loads(self.policy_path.read_text(encoding="utf-8"))["sandbox"], sandbox)
+
+        with (
+            mock.patch.object(qwen_agent, "_query_gpu_vram", return_value={}),
+            mock.patch.object(qwen_agent, "get_llama_swap_running_models", return_value=[]),
+        ):
+            code, body = _no_proxy_request(f"{self.base}/api/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["sandbox"], req)
+
+        with mock.patch.object(qwen_team, "run_doctor", return_value={"ok": True}) as doctor:
+            code, _ = _no_proxy_request(
+                f"{self.base}/api/doctor", method="POST", headers=headers, body={"cwd": str(self.tmp)},
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(doctor.call_args.kwargs["policy"]["sandbox"], sandbox)
+
+        # Failed updates cannot replace a working image or turn on host execution.
+        with mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": False, "error": "image missing"}):
+            code, body = _no_proxy_request(
+                endpoint, method="POST", headers=headers, body={"runner": "docker", "docker_image": "missing:latest"},
+            )
+        self.assertEqual(code, 400)
+        self.assertIn("image missing", body)
+        code, _ = _no_proxy_request(endpoint, method="POST", headers=headers, body={"runner": "os"})
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(self.policy_path.read_text(encoding="utf-8"))["sandbox"], sandbox)
 
 
 if __name__ == "__main__":

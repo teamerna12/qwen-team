@@ -445,6 +445,7 @@ def run_doctor(
     local_only: bool = True,
     no_pr: bool = True,
     lock_path: Path = GPU_LOCK_PATH,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run preflight diagnostics. Never mutates .gpu.lock when read_only_lock=True."""
     if check_remote is None:
@@ -461,7 +462,8 @@ def run_doctor(
     if not ws.exists() or not ws.is_dir():
         errors.append(f"Workspace directory does not exist: {ws}")
 
-    sandbox = qwen_agent.check_docker_sandbox(load_policy().get("sandbox"))
+    effective_policy = load_policy() if policy is None else policy
+    sandbox = qwen_agent.check_docker_sandbox(effective_policy.get("sandbox", {}))
     checks["sandbox"] = sandbox
     if not sandbox["ok"]:
         errors.append(sandbox["error"])
@@ -2274,7 +2276,10 @@ def run_pipeline(
     valid_codex_effort = validate_codex_effort(codex_reasoning_effort) or None
 
     if not skip_doctor:
-        doc = run_doctor(repo, check_remote=not no_pr, read_only_lock=True, base_url=base_url, local_only=local_only, no_pr=no_pr, lock_path=lock_path)
+        doc = run_doctor(
+            repo, check_remote=not no_pr, read_only_lock=True, base_url=base_url,
+            local_only=local_only, no_pr=no_pr, lock_path=lock_path, policy=policy,
+        )
         if not doc["ok"]:
             err_msg = "Preflight doctor failed: " + "; ".join(doc["errors"])
             _record_failed_run(
