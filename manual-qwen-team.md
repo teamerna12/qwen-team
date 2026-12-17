@@ -191,8 +191,7 @@ C:\Qwen\qwen-team.cmd clean --cwd C:\path\to\your-repo --older-than 7d --keep 10
 - **วิธีแก้**: กดปุ่ม **`Inspect`** ในหน้าเว็บ แล้วอ่านช่อง `hold_reason` เพื่อดูสาเหตุที่ชัดเจน (โค้ดที่ AI ทำไว้ยังเก็บอยู่ใน branch `qwen/<run-id>` ไม่หายไปไหน)
 
 ### ปัญหาที่ 5: อยากปิดระบบทั้งหมดเมื่อเลิกใช้งาน (คืนการ์ดจอ 100%)
-1. ปิดหน้าต่าง `start-qwen-team-ui.cmd` (กด `Ctrl+C` หรือกดกากบาทปิด)
-2. ดับเบิลคลิก **`C:\Qwen\stop-qwen.cmd`** เพื่อปิด `llama-swap` และ `llama-server` พร้อมคืนพื้นที่การ์ดจอทั้งหมด
+ดับเบิลคลิก **`C:\Qwen\qwen-team-stop.cmd`** เพียงไฟล์เดียว ระบบจะปิดทั้งงาน `qwen-team`, หน้าเว็บ Dashboard, `llama-swap`, `llama-server`, ล้าง `.gpu.lock` และแสดงพื้นที่การ์ดจอ (VRAM) ที่คืนกลับมาทันทีครับ
 
 ---
 
@@ -201,8 +200,9 @@ C:\Qwen\qwen-team.cmd clean --cwd C:\path\to\your-repo --older-than 7d --keep 10
 | ไฟล์ | หน้าที่ |
 | :--- | :--- |
 | `start-llama-swap.cmd` | เปิดเซิร์ฟเวอร์ AI หลัก (สลับโมเดลอัตโนมัติบนการ์ดจอ) |
-| `start-qwen-team-ui.cmd` | เปิดหน้าเว็บควบคุม `http://127.0.0.1:8088/` |
-| `stop-qwen.cmd` | ปิดเซิร์ฟเวอร์ AI ทั้งหมดและคืนพื้นที่การ์ดจอ |
+| `start-qwen-team-ui.cmd` | เปิดหน้าเว็บควบคุม `http://127.0.0.1:8088/` (รันแบบ background + เปิดเบราว์เซอร์อัตโนมัติ) |
+| `qwen-team-stop.cmd` | ปิดระบบ `qwen-team` ทั้งหมด (Pipeline + Web UI + `llama-swap` + `llama-server`) และคืนการ์ดจอ 100% |
+| `stop-qwen.cmd` | ปิดเฉพาะเซิร์ฟเวอร์ AI (`llama-swap` / `llama-server`) |
 | `qwen-team.cmd` | ตัวสั่งงานผ่าน Command Prompt (`doctor`, `run`, `status`, `resume`, `clean`, `queue`) |
 | `llama-swap.yaml` | ไฟล์ตั้งค่าโมเดลทั้ง 3 ตัว (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.8-27B`) |
 | `qwen-team-policy.json` | ไฟล์ตั้งค่ากฎความปลอดภัย (คำสั่งที่อนุญาต/ห้าม, ลิมิตจำนวนรอบ, ตัวสแกนรหัสผ่าน) |

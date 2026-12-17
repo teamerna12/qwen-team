@@ -848,16 +848,17 @@ def _compute_error_fingerprint(text: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
-def _update_recent_runs(entry: dict[str, Any], recent_path: Path = RECENT_RUNS_PATH) -> None:
+def _update_recent_runs(entry: dict[str, Any], recent_path: Path | None = None) -> None:
+    target = recent_path or RECENT_RUNS_PATH
     try:
         items: list[dict[str, Any]] = []
-        if recent_path.exists():
-            loaded = json.loads(recent_path.read_text(encoding="utf-8"))
+        if target.exists():
+            loaded = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(loaded, list):
                 items = loaded
         items = [x for x in items if x.get("run_id") != entry.get("run_id")]
         items.insert(0, entry)
-        atomic_write_json(recent_path, items[:30])
+        atomic_write_json(target, items[:30])
     except Exception:
         pass
 
