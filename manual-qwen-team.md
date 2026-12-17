@@ -17,7 +17,7 @@
 | **5. ผู้เชี่ยวชาญพิเศษ (Codex CLI)** | Cloud Codex *(เรียกเฉพาะตอนจำเป็น)* | ถ้าทีมในเครื่องแก้ไม่ผ่านจริงๆ จะส่งต่อให้ตัวช่วยบนคลาวด์เข้ามาช่วยแก้อีก 1 รอบ แล้วให้ Reviewer ในเครื่องตรวจซ้ำ |
 
 ### ทำไมระบบนี้ถึงปลอดภัยสำหรับมือใหม่?
-- **แยกห้องซ้อมทำงาน (`git worktree`) + รันเทสแบบ Sandbox**: AI จะไม่ได้แก้ไฟล์ต้นฉบับของคุณโดยตรง และตอนรัน build/test จะตัด credentials/tokens จาก host, แยก `HOME`/`TEMP`, และจำกัดโปรเซสด้วย Windows Job Object (จำกัดจำนวนโปรเซส, หน่วยความจำ, บล็อกการเข้าถึง clipboard/desktop และฆ่า process tree อัตโนมัติ) พร้อมรองรับ Docker container (`--network=none --read-only --cap-drop=ALL`) ใน `qwen-team-policy.json`
+- **แยกโค้ดด้วย `git worktree` และรัน build/test แบบ Sandbox (รองรับทั้ง OS และ Linux Docker)**: ค่าเริ่มต้นใช้โหมด **`OS` (Windows Job Object)** แยก `HOME`/`TEMP`, ตัด credentials/tokens ของ host และจำกัดจำนวนโปรเซส/หน่วยความจำ หรือสลับเป็นโหมด **`Docker`** (Linux container แบบ `--network=none --read-only --cap-drop=ALL --pull=never`) ได้จากหน้าเว็บเมื่อต้องการการแยกสภาพแวดล้อมสูงสุด
 - **ค่าเริ่มต้นปลอดภัย (Local-only + No PR)**: โดยค่าเริ่มต้นระบบจะรันเฉพาะ AI ในเครื่องและยังไม่ push หรือเปิด PR ขึ้น GitHub จนกว่าผู้ใช้จะติ๊กเปิด `Enable Cloud Codex` หรือ `Enable GitHub push / Draft PR` แยกกัน
 - **ต้องมีหลักฐานว่ารันเทสต์จริงอย่างน้อย 1 เคสก่อนส่งงาน**: ระบบจะใช้คำสั่งทดสอบที่ repo กำหนดไว้ (`.qwen-team.json`, `package.json`, `pyproject.toml`, ฯลฯ) และตรวจสอบผลลัพธ์ว่ามีเคสทดสอบรันผ่านอย่างน้อย 1 เคส (ไม่นับ `exit 0` ที่รัน `0 tests`) มิฉะนั้นจะขึ้นสถานะ **`unverified`** และหยุดก่อนเผยแพร่เสมอ
 - **มีตัวกันความลับหลุด**: ถ้าระบบตรวจเจอไฟล์ `.env`, รหัสผ่าน, หรือ API Key ในโค้ด จะหยุดส่งงานทันที
@@ -26,6 +26,10 @@
 ### ความต้องการของระบบ (Prerequisites)
 - **Python ขั้นต่ำ**: **Python 3.10 ขึ้นไป** *(แนะนำ Python 3.11–3.14; Python 3.9 ไม่รองรับและจะบันทึกไฟล์ state ไม่ได้)*
 - **Git** (รองรับ `git worktree`) และการ์ดจอ NVIDIA ที่มี VRAM ว่างเพียงพอ (หรือ `llama-swap` ที่พร้อมใช้งาน)
+- **Docker Engine โหมด Linux containers *(เลือกใช้เมื่อสลับเป็นโหมด `Docker`)*:** ใช้ engine ที่ได้รับอนุญาตจากองค์กร เช่น Rancher Desktop (`dockerd (moby)`) และเตรียม image ในเครื่องให้พร้อมทำงานแบบ offline แล้วระบุใน `sandbox.docker_image` ของ `qwen-team-policy.json` (เช่น `mcr.microsoft.com/devcontainers/python:3.12`) ตัวรันจะไม่แอบดาวน์โหลด image ให้เอง และ `doctor` จะตรวจให้เมื่อเลือกโหมด `Docker`
+- สำหรับ Go ระบบรันทดสอบแบบ JSON และปิดการใช้ผลจาก cache นับเฉพาะผลระดับ test case ที่รันและผ่านจริง ไม่ถือว่าบรรทัดสรุประดับแพ็กเกจเป็นเคสทดสอบ
+- ผลเทสต์จากก่อนอัปเกรดไม่ใช้ปลดล็อกการเผยแพร่ งานเก่าที่ค้างก่อน push ให้เริ่ม run ใหม่
+- ควรใช้ค่าเริ่มต้นที่แยก `git worktree` และไม่ใช้ `--no-worktree` กับงานจริง (หากใช้โหมด `Docker` คำสั่งทดสอบไม่ควรพึ่งเครื่องมือบน host หรือเครือข่ายระหว่างรัน)
 
 ---
 
@@ -67,13 +71,11 @@
 - ปุ่มสีเทา **`Clear STOP`** = กดปลดเบรกเมื่อพร้อมให้ AI กลับมาทำงานใหม่
 
 ### ส่วนที่ 2: กล่อง `Runtime & GPU Status` (ดูสุขภาพเครื่องและสลับ Sandbox)
-- แสดงพื้นที่การ์ดจอ (VRAM), สถานะของ `llama-swap`, สถานะการล็อกการ์ดจอ (`GPU Lock: FREE` แปลว่าว่าง พร้อมรับงาน), และโหมด **Sandbox** ที่กำลังใช้งาน (`OS (Windows Job)` หรือ `DOCKER (<image>)`)
-- ปุ่ม **`Run Preflight Doctor`**: แนะนำให้กดเช็ก 1 ครั้งก่อนสั่งงานจริง
-  - ถ้าผลออกมาเป็น `"ok": true` แปลว่าทุกอย่างพร้อมลุย!
-  - ถ้า `"ok": false` ให้ดูข้อความในช่อง `"errors"` (ดูวิธีแก้ในหัวข้อที่ 6)
-- ปุ่ม **`Sandbox: OS`** / **`Sandbox: Docker`**: กดสลับโหมด Sandbox ได้ทันทีจากหน้าเว็บ (ปุ่มสีน้ำเงินคือโหมดที่ใช้อยู่ และจะบันทึกลง `qwen-team-policy.json` ให้อัตโนมัติ)
+- แสดง VRAM, สถานะ `llama-swap`, การล็อก GPU และโหมด **Sandbox** ที่กำลังใช้งาน (`OS (Windows Job)` หรือ `Docker (<image>)`)
+- ปุ่ม **`Sandbox: OS`** / **`Sandbox: Docker`**: กดสลับโหมด Sandbox ได้ทันทีจากหน้าเว็บ (ปุ่มสีน้ำเงินคือโหมดที่ใช้อยู่ และบันทึกลง `qwen-team-policy.json` ให้อัตโนมัติ)
   - **`OS` (ค่าเริ่มต้น)**: ใช้ Windows Job Object + แยก `HOME`/`TEMP` + ตัด credentials — รันได้กับทุกภาษาและใช้ `.venv` / `node_modules` บน Windows ได้ทันที
-  - **`Docker`**: รันคำสั่งเทสใน Linux container แบบตัดเน็ต 100% (`--network=none --read-only --cap-drop=ALL`) — ต้องเปิด Rancher Desktop (โหมด `dockerd (moby)`) หรือ Docker Linux containers ค้างไว้ และตั้ง `sandbox.docker_image` ใน `qwen-team-policy.json` (ปัจจุบันตั้งเป็น `mcr.microsoft.com/devcontainers/python:3.12`)
+  - **`Docker`**: รันคำสั่งใน Linux container แบบตัดเน็ต 100% (`--network=none --read-only --cap-drop=ALL --pull=never`) — ต้องเปิด Docker Engine โหมด Linux เช่น Rancher Desktop (`dockerd (moby)`) และตั้งชื่อ image ที่มีอยู่บนเครื่องในช่อง **`Approved local Docker image`** แล้วกด **`Save Docker image`** (ระบบจะตรวจว่า image มีอยู่ในเครื่องจริงโดยไม่แอบ pull ให้เอง)
+- กด **`Run Preflight Doctor`** ก่อนเริ่มงาน เพื่อตรวจ VRAM, โมเดล, Git และ Sandbox (ถ้าได้ `"ok": false` ให้ดู `errors` และแก้ก่อนเริ่มงาน)
 
 ### ส่วนที่ 3: กล่อง `Launch New Run` (ช่องสั่งงาน AI)
 กรอกแค่ 2 ช่องหลัก แล้วกดปุ่ม:

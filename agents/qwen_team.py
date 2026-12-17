@@ -55,6 +55,9 @@ RECOMMENDED_CODEX_MODELS: tuple[tuple[str, str], ...] = (
     ("gpt-6.2-sol-light", "GPT-6.2 Sol Light"),
 )
 
+VALIDATION_POLICY_VERSION = 2
+
+
 DEFAULT_POLICY: dict[str, Any] = {
     "version": 2,
     "sandbox": {
@@ -443,6 +446,7 @@ def run_doctor(
     local_only: bool = True,
     no_pr: bool = True,
     lock_path: Path = GPU_LOCK_PATH,
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run preflight diagnostics. Never mutates .gpu.lock when read_only_lock=True."""
     if check_remote is None:
@@ -458,6 +462,12 @@ def run_doctor(
     ws = Path(workspace_dir).resolve()
     if not ws.exists() or not ws.is_dir():
         errors.append(f"Workspace directory does not exist: {ws}")
+
+    effective_policy = load_policy() if policy is None else policy
+    sandbox = qwen_agent.check_sandbox(effective_policy.get("sandbox", {}))
+    checks["sandbox"] = sandbox
+    if not sandbox["ok"]:
+        errors.append(sandbox["error"])
 
     # 1. Runtime & GPU Warm-VRAM + PLIM Contender
     vram = qwen_agent._query_gpu_vram()
@@ -1231,7 +1241,7 @@ def _apply_repo_validation_policy(
         plan["validation_source"] = repo_src
         plan["validation_pinned"] = True
         return
-    if repo_cmd and (not plan_cmd or not qwen_agent.is_real_test_command(plan_cmd)):
+    if repo_cmd:
         plan["validation_command"] = repo_cmd
         plan["validation_source"] = repo_src
         plan["validation_pinned"] = False
@@ -1420,7 +1430,15 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
     if val_cmd.strip() and val is not None:
         val_exit = int(val.get("exit_code", 0 if val.get("passed") else 1))
         val_output = str(val.get("output") or "")
-        evidence = qwen_agent.parse_test_execution_evidence(val_output, val_exit, command=val_cmd)
+        if "verified" in val and "tests_executed" in val:
+            evidence = {
+                "verified": bool(val["verified"] and val["tests_executed"] > 0),
+                "tests_executed": int(val["tests_executed"]),
+                "runner_detected": val.get("runner_detected") or "unknown",
+                "reason": val.get("evidence_reason") or "No passing test case verified.",
+            }
+        else:
+            evidence = qwen_agent.parse_test_execution_evidence(val_output, val_exit, command=val_cmd)
         if val_exit != 0:
             verified = False
             passed = False
@@ -1464,6 +1482,7 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
     }
     ctx.state["verification_status"] = verification_status
     ctx.state["verified_test_count"] = tests_executed
+    ctx.state["validation_policy_version"] = VALIDATION_POLICY_VERSION
     atomic_write_json(ctx.run_dir / f"test_report_attempt_{attempt}.json", report)
     ctx.audit(
         {
@@ -1695,9 +1714,9 @@ def stage_codex_escalate(
             val_out = f"Unverified: '{val_cmd}' is not a recognized test runner."
             evidence = {"verified": False, "tests_executed": 0, "runner_detected": "non_test_command", "reason": val_out}
         else:
-            val_exec: str | list[str] = qwen_agent._parse_direct_argv(
+            val_exec = qwen_agent._container_validation_argv(
                 val_cmd,
-                ctx.extra_env,
+                env=ctx.extra_env,
                 workspace=ctx.workspace_dir,
                 resolve_host_exe=not qwen_agent._is_docker_sandbox(ctx.policy.get("sandbox")),
             )
@@ -1750,6 +1769,7 @@ def stage_codex_escalate(
     ctx.state["codex_succeeded"] = True
     ctx.state["verification_status"] = verification_status
     ctx.state["verified_test_count"] = tests_executed
+    ctx.state["validation_policy_version"] = VALIDATION_POLICY_VERSION
     ctx.state["post_codex_validation_passed"] = overall_passed
     ctx.save_state()
     return out
@@ -1845,11 +1865,16 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
     ctx.state["stage"] = "publish"
     ctx.save_state()
 
-    # Never publish without a real passing validation_command execution with >= 1 verified test case
-    if ctx.state.get("verification_status") != "verified" or int(ctx.state.get("verified_test_count") or 0) < 1:
+    # Pre-upgrade verification is not evidence under the current validation policy.
+    if (
+        ctx.state.get("validation_policy_version") != VALIDATION_POLICY_VERSION
+        or ctx.state.get("verification_status") != "verified"
+        or int(ctx.state.get("verified_test_count") or 0) < 1
+    ):
         return _unverified_run(
             ctx,
-            "Unverified: refused to publish because at least 1 passing test case must be verified first.",
+            "Unverified: refused to publish without a passing test under the current validation policy. "
+            "Start a new run if this result predates the policy.",
         )
 
     # Protected-branch check
@@ -2257,7 +2282,10 @@ def run_pipeline(
     valid_codex_effort = validate_codex_effort(codex_reasoning_effort) or None
 
     if not skip_doctor:
-        doc = run_doctor(repo, check_remote=not no_pr, read_only_lock=True, base_url=base_url, local_only=local_only, no_pr=no_pr, lock_path=lock_path)
+        doc = run_doctor(
+            repo, check_remote=not no_pr, read_only_lock=True, base_url=base_url,
+            local_only=local_only, no_pr=no_pr, lock_path=lock_path, policy=policy,
+        )
         if not doc["ok"]:
             err_msg = "Preflight doctor failed: " + "; ".join(doc["errors"])
             _record_failed_run(
