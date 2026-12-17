@@ -22,12 +22,12 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
@@ -804,8 +804,64 @@ def _parse_direct_argv(
     return tokens
 
 
-def _is_docker_sandbox(sandbox_config: dict[str, Any] | None) -> bool:
-    return bool(sandbox_config and str(sandbox_config.get("runner") or "").strip().lower() == "docker")
+def _is_go_test(tokens: list[str]) -> bool:
+    return len(tokens) >= 2 and _normalize_exe_token(tokens[0]) == "go" and tokens[1] == "test"
+
+
+def _container_validation_argv(command: str) -> list[str]:
+    argv = _parse_direct_argv(command, resolve_host_exe=False)
+    if not _is_go_test(argv):
+        return argv
+    # Do not let a plan suppress JSON or change the fresh-run requirement.
+    args = []
+    for arg in argv[2:]:
+        flag = arg.split("=", 1)[0]
+        if arg in ("-json", "-json=true", "-count=1", "-test.count=1"):
+            continue
+        if flag in ("-json", "-count", "-test.count", "-args", "--"):
+            raise ValueError("Go validation uses JSON and a fresh single run; remove conflicting test flags.")
+        args.append(arg)
+    return [*argv[:2], "-json", "-count=1", *args]
+
+
+def _go_test_evidence(output: str) -> dict[str, Any]:
+    started: set[tuple[str, str]] = set()
+    passed: set[tuple[str, str]] = set()
+    cached: set[str] = set()
+    failed = False
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        package, test = event.get("Package"), event.get("Test")
+        if not isinstance(package, str) or not package:
+            continue
+        action = event.get("Action")
+        if action in ("fail", "build-fail"):
+            failed = True
+        out = event.get("Output")
+        if not test and action == "output" and isinstance(out, str) and re.fullmatch(r"ok\s+\S+\s+\(cached\)", out.strip()):
+            cached.add(package)
+        if not isinstance(test, str) or not test:
+            continue
+        key = (package, test)
+        if action == "run":
+            started.add(key)
+        elif action == "pass" and key in started:
+            passed.add(key)
+    count = sum(package not in cached for package, _ in passed)
+    verified = bool(count and not failed)
+    return {
+        "verified": verified,
+        "tests_executed": count if verified else 0,
+        "runner_detected": "go",
+        "reason": f"Go ran {count} passing test case(s)" if verified else "No fresh passing Go test case was verified.",
+    }
 
 
 TEST_RUNNER_ALLOW_PREFIXES: tuple[tuple[str, ...], ...] = (
@@ -881,6 +937,8 @@ def parse_test_execution_evidence(
             "runner_detected": "failed",
             "reason": f"Validation command exited with non-zero code {exit_code}.",
         }
+    if command and _is_go_test(shlex.split(command, posix=False)):
+        return _go_test_evidence(text)
     for pat in ZERO_TEST_PATTERNS:
         m = pat.search(text)
         if m:
@@ -895,8 +953,10 @@ def parse_test_execution_evidence(
     m = re.search(r"\bRan\s+(\d+)\s+tests?\s+in\b", text)
     if m:
         count = int(m.group(1))
-        if count >= 1 and re.search(r"(?m)^OK\b", text):
-            return {"verified": True, "tests_executed": count, "runner_detected": "unittest", "reason": f"unittest ran {count} test(s)"}
+        ok = re.search(r"(?m)^OK(?: \(([^\n]*)\))?\s*$", text)
+        nonpasses = sum(int(n) for n in re.findall(r"(?:skipped|expected failures)=(\d+)", (ok.group(1) or "") if ok else ""))
+        if ok and count > nonpasses:
+            return {"verified": True, "tests_executed": count - nonpasses, "runner_detected": "unittest", "reason": f"unittest passed {count - nonpasses} test(s)"}
         return {"verified": False, "tests_executed": count, "runner_detected": "unittest", "reason": f"unittest reported {count} test(s) without OK"}
 
     # 2. pytest: "5 passed" (with no failed/error)
@@ -928,16 +988,8 @@ def parse_test_execution_evidence(
         if count >= 1:
             return {"verified": True, "tests_executed": count, "runner_detected": "node_test", "reason": f"node --test passed {count} test(s)"}
 
-    # 6. Go test: "--- PASS:" lines or "ok  pkg/name 0.01s"
-    go_passes = re.findall(r"(?m)^---\s+PASS:\s+", text)
-    if go_passes:
-        return {"verified": True, "tests_executed": len(go_passes), "runner_detected": "go", "reason": f"go test passed {len(go_passes)} test(s)"}
-    go_pkgs = re.findall(r"(?m)^ok\s+\S+\s+(?:\d+\.\d+s|\(cached\))", text)
-    if go_pkgs:
-        return {"verified": True, "tests_executed": len(go_pkgs), "runner_detected": "go", "reason": f"go test passed {len(go_pkgs)} package(s)"}
-
-    # 7. TAP output: "ok 1 - ..."
-    tap_ok = re.findall(r"(?m)^ok\s+\d+\b", text)
+    # 6. TAP output: counting only passing, non-skipped test results.
+    tap_ok = [line for line in text.splitlines() if re.match(r"^ok\s+\d+\b", line) and not re.search(r"#\s*(?:skip|todo)\b", line, re.I)]
     if tap_ok and not re.search(r"(?m)^not\s+ok\s+\d+\b", text):
         return {"verified": True, "tests_executed": len(tap_ok), "runner_detected": "tap", "reason": f"TAP reported {len(tap_ok)} passing test(s)"}
 
@@ -949,218 +1001,38 @@ def parse_test_execution_evidence(
     }
 
 
-SANDBOX_ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
-    {
-        "PATH",
-        "PATHEXT",
-        "COMSPEC",
-        "SYSTEMROOT",
-        "WINDIR",
-        "SYSTEMDRIVE",
-        "OS",
-        "NUMBER_OF_PROCESSORS",
-        "PROCESSOR_ARCHITECTURE",
-        "PROCESSOR_IDENTIFIER",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "PROGRAMDATA",
-        "COMMONPROGRAMFILES",
-        "COMMONPROGRAMFILES(X86)",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TERM",
-        "TZ",
-        "NO_COLOR",
-        "CI",
-        "PYTHONUTF8",
-        "PYTHONIOENCODING",
-        "VIRTUAL_ENV",
-        "NODE_PATH",
-        "SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-    }
-)
-
-SANDBOX_SENSITIVE_ENV_RE = re.compile(
-    r"(TOKEN|SECRET|PASSWORD|PASSWD|PWD|API_?KEY|AUTH|CREDENTIAL|COOKIE|SESSION|PRIVATE_?KEY|"
-    r"AWS_|AZURE_|GCP_|GOOGLE_|GITHUB_|GH_|OPENAI_|ANTHROPIC_|NPM_|PYPI_|SSH_|GPG_|DOCKER_)",
-    re.IGNORECASE,
-)
+def _docker_sandbox_settings(config: dict[str, Any] | None) -> tuple[str, int, int]:
+    if config is None:
+        policy_path = ROOT_DIR / "qwen-team-policy.json"
+        if policy_path.is_file():
+            policy = json.loads(policy_path.read_text(encoding="utf-8"))
+            config = policy.get("sandbox") if isinstance(policy, dict) else None
+    cfg = config if isinstance(config, dict) else {}
+    if str(cfg.get("runner", "docker")).strip().lower() != "docker":
+        raise ValueError("Host execution is disabled for agent commands. Set sandbox.runner to 'docker'.")
+    image = str(cfg.get("docker_image") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]*", image):
+        raise ValueError("Set sandbox.docker_image to an approved, locally available Linux Docker image.")
+    processes = int(cfg.get("max_processes", 64))
+    memory = int(cfg.get("max_memory_mb", 4096))
+    if processes <= 0 or memory <= 0:
+        raise ValueError("Docker sandbox process and memory limits must be positive.")
+    return image, processes, memory
 
 
-def build_sandboxed_env(
-    extra_env: dict[str, str] | None = None,
-    sandbox_root: Path | None = None,
-) -> tuple[dict[str, str], Path | None]:
-    """Build a stripped, credential-free environment with isolated home/temp directories."""
-    created_root: Path | None = None
-    if sandbox_root is None:
-        created_root = Path(tempfile.mkdtemp(prefix="qwen_sandbox_"))
-        root = created_root
-    else:
-        root = Path(sandbox_root)
-        root.mkdir(parents=True, exist_ok=True)
-
-    home_dir = root / "home"
-    tmp_dir = root / "tmp"
-    appdata_dir = root / "appdata"
-    localappdata_dir = root / "localappdata"
-    for d in (home_dir, tmp_dir, appdata_dir, localappdata_dir, home_dir / ".config", home_dir / ".cache"):
-        d.mkdir(parents=True, exist_ok=True)
-
-    empty_gitconfig = home_dir / ".gitconfig"
-    if not empty_gitconfig.exists():
-        empty_gitconfig.write_text("[core]\n\tautocrlf = false\n", encoding="utf-8")
-    empty_npmrc = home_dir / ".npmrc"
-    if not empty_npmrc.exists():
-        empty_npmrc.write_text("", encoding="utf-8")
-
-    env: dict[str, str] = {}
-    for k, v in os.environ.items():
-        if k.upper() in SANDBOX_ALLOWED_ENV_KEYS and not SANDBOX_SENSITIVE_ENV_RE.search(k):
-            env[k] = v
-
-    # Isolate user profile, temp dirs, and credential/config lookups away from the host
-    env["HOME"] = str(home_dir)
-    env["USERPROFILE"] = str(home_dir)
-    if os.name == "nt" and home_dir.drive:
-        env["HOMEDRIVE"] = home_dir.drive
-        env["HOMEPATH"] = str(home_dir)[len(home_dir.drive) :]
-    env["APPDATA"] = str(appdata_dir)
-    env["LOCALAPPDATA"] = str(localappdata_dir)
-    env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
-    env["XDG_DATA_HOME"] = str(home_dir / ".local" / "share")
-    env["XDG_CACHE_HOME"] = str(home_dir / ".cache")
-    env["TEMP"] = str(tmp_dir)
-    env["TMP"] = str(tmp_dir)
-    env["TMPDIR"] = str(tmp_dir)
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_CONFIG_GLOBAL"] = str(empty_gitconfig)
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GCM_INTERACTIVE"] = "never"
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["PYTHONNOUSERSITE"] = "1"
-    env["PYTHONUTF8"] = "1"
-    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-    env["NPM_CONFIG_USERCONFIG"] = str(empty_npmrc)
-    env["QWEN_SANDBOXED"] = "1"
-
-    if extra_env:
-        for k, v in extra_env.items():
-            if not SANDBOX_SENSITIVE_ENV_RE.search(k):
-                env[k] = v
-
-    return env, created_root
-
-
-class _Win32SandboxJob:
-    """Windows kernel Job Object enforcing process limits, memory limits, UI isolation, and kill-on-close."""
-
-    def __init__(self, max_processes: int = 64, max_memory_mb: int = 4096) -> None:
-        self.handle: int = 0
-        self.ui_restricted: bool = False
-        self.active: bool = False
-        if os.name != "nt":
-            return
-
-        class IO_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_uint64),
-                ("WriteOperationCount", ctypes.c_uint64),
-                ("OtherOperationCount", ctypes.c_uint64),
-                ("ReadTransferCount", ctypes.c_uint64),
-                ("WriteTransferCount", ctypes.c_uint64),
-                ("OtherTransferCount", ctypes.c_uint64),
-            ]
-
-        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64),
-                ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", ctypes.c_uint32),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", ctypes.c_uint32),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", ctypes.c_uint32),
-                ("SchedulingClass", ctypes.c_uint32),
-            ]
-
-        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                ("IoInfo", IO_COUNTERS),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        class JOBOBJECT_BASIC_UI_RESTRICTIONS(ctypes.Structure):
-            _fields_ = [("UIRestrictionsClass", ctypes.c_uint32)]
-
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-        kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-        kernel32.SetInformationJobObject.restype = ctypes.c_int
-        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
-        kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        kernel32.TerminateJobObject.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
-        self._kernel32 = kernel32
-
-        job = kernel32.CreateJobObjectW(None, None)
-        if not job:
-            return
-        self.handle = int(job)
-
-        # JobObjectExtendedLimitInformation = 9
-        # KILL_ON_JOB_CLOSE (0x2000) | DIE_ON_UNHANDLED_EXCEPTION (0x0400) | ACTIVE_PROCESS (0x0008) | JOB_MEMORY (0x0200)
-        ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        ext.BasicLimitInformation.LimitFlags = 0x2000 | 0x0400 | 0x0008 | 0x0200
-        ext.BasicLimitInformation.ActiveProcessLimit = max(4, int(max_processes))
-        ext.JobMemoryLimit = max(256, int(max_memory_mb)) * 1024 * 1024
-        ok_ext = kernel32.SetInformationJobObject(
-            ctypes.c_void_p(self.handle),
-            9,
-            ctypes.byref(ext),
-            ctypes.sizeof(ext),
-        )
-        if ok_ext:
-            self.active = True
-
-        # JobObjectBasicUIRestrictions = 4 (block clipboard, desktop, display, exitwindows, handles)
-        ui = JOBOBJECT_BASIC_UI_RESTRICTIONS()
-        ui.UIRestrictionsClass = 0x000000FF
-        ok_ui = kernel32.SetInformationJobObject(
-            ctypes.c_void_p(self.handle),
-            4,
-            ctypes.byref(ui),
-            ctypes.sizeof(ui),
-        )
-        self.ui_restricted = bool(ok_ui)
-
-    def assign(self, proc_handle: int) -> bool:
-        if not self.handle or not self.active:
-            return False
-        return bool(self._kernel32.AssignProcessToJobObject(ctypes.c_void_p(self.handle), ctypes.c_void_p(proc_handle)))
-
-    def terminate_and_close(self) -> None:
-        if not self.handle:
-            return
-        try:
-            self._kernel32.TerminateJobObject(ctypes.c_void_p(self.handle), 1)
-        except Exception:
-            pass
-        try:
-            self._kernel32.CloseHandle(ctypes.c_void_p(self.handle))
-        except Exception:
-            pass
-        self.handle = 0
+def check_docker_sandbox(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Preflight without running a container or fetching an image."""
+    try:
+        image, _, _ = _docker_sandbox_settings(config)
+        server = _run_process_tree(["docker", "info", "--format", "{{.OSType}}"], cwd=ROOT_DIR, timeout=8)
+        if server["exit_code"] or server["stdout"].strip() != "linux":
+            raise ValueError("A running Linux Docker engine is required; no host fallback is available.")
+        inspected = _run_process_tree(["docker", "image", "inspect", "--format", "{{.Os}}", image], cwd=ROOT_DIR, timeout=8)
+        if inspected["exit_code"] or inspected["stdout"].strip() != "linux":
+            raise ValueError(f"Approved Linux Docker image '{image}' is not available locally.")
+    except (OSError, ValueError, TypeError) as exc:
+        return {"ok": False, "error": f"Docker sandbox not ready: {exc}"}
+    return {"ok": True, "runner": "docker", "image": image}
 
 
 def _run_process_tree(
@@ -1172,123 +1044,58 @@ def _run_process_tree(
     sandbox: bool = False,
     sandbox_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute a subprocess with Windows process-tree kill on timeout so orphaned children cannot hang pipes.
-
-    When sandbox=True:
-      - Strips host credentials/tokens from the environment and isolates HOME/USERPROFILE/TEMP.
-      - If sandbox_config.runner == 'docker': runs inside an ephemeral container (--network=none, --read-only,
-        --cap-drop=ALL, --security-opt=no-new-privileges, --pids-limit, --memory) with bare container argv.
-      - Otherwise (runner == 'os' / 'win32_job'): enforces a Windows kernel Job Object (UI restrictions,
-        active process & memory limits, kill-on-close) on Windows or POSIX session/rlimits on Unix.
-    """
-    if isinstance(cmd, str):
+    """Run infrastructure commands on the host, and sandboxed agent commands only in Docker."""
+    docker_name: str | None = None
+    run_cwd = Path(cwd)
+    run_env = os.environ.copy()
+    if sandbox:
+        image, max_procs, max_mem_mb = _docker_sandbox_settings(sandbox_config)
+        if isinstance(cmd, str) or not cmd:
+            raise ValueError("Docker sandbox requires direct executable arguments, not a host shell.")
+        executable, *args = cmd
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", executable):
+            raise ValueError("Docker sandbox requires a bare container executable name.")
+        ws_mount = str(run_cwd.resolve())
+        if any(c in ws_mount for c in (',', '"', '\n', '\r')):
+            raise ValueError("Workspace path cannot be represented as a Docker bind mount.")
+        docker_name = f"qwen-test-{uuid.uuid4().hex}"
+        argv = [
+            "docker", "run", "--rm", "--name", docker_name,
+            "--pull=never", "--network=none", "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "--pids-limit", str(max_procs), "--memory", f"{max_mem_mb}m",
+            "--env", "HOME=/tmp", "--env", "XDG_CACHE_HOME=/tmp/.cache",
+            "--env", "PYTHONUTF8=1", "--env", "PYTHONNOUSERSITE=1",
+            "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "CI=1",
+            "--env", "GIT_TERMINAL_PROMPT=0",
+            "--mount", f"type=bind,source={ws_mount},target=/workspace",
+            "--workdir", "/workspace", "--entrypoint", executable,
+            *(["--interactive"] if stdin_text is not None else []),
+            image, *args,
+        ]
+        # Docker CLI uses the configured daemon; no inherited values are passed to the container.
+        # Resolve the CLI from the agent installation context, never from the target worktree.
+        run_cwd = ROOT_DIR
+    elif isinstance(cmd, str):
         stripped = cmd.lstrip()
         if stripped.startswith('"'):
             stripped = f"& {stripped}"
-        argv: list[str] = ["powershell.exe", "-NoProfile", "-Command", stripped]
+        argv = ["powershell.exe", "-NoProfile", "-Command", stripped]
     else:
         argv = list(cmd)
-
-    sandbox_tmp_root: Path | None = None
-    cfg = sandbox_config or {}
-    runner = str(cfg.get("runner") or "os").strip().lower()
-    use_docker = bool(sandbox and runner == "docker")
-    sandbox_meta: dict[str, Any] = {
-        "enabled": bool(sandbox),
-        "runner": runner if sandbox else "none",
-        "env_isolated": False,
-        "os_job_object": False,
-        "ui_restrictions": False,
-        "docker": False,
-    }
-
-    if sandbox and cfg.get("isolate_env", True):
-        run_env, sandbox_tmp_root = build_sandboxed_env(extra_env=env)
-        sandbox_meta["env_isolated"] = True
-    else:
-        run_env = os.environ.copy()
-        if env:
-            run_env.update(env)
-
-    if use_docker:
-        image = str(cfg.get("docker_image") or "").strip()
-        if not image:
-            if sandbox_tmp_root is not None:
-                shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
-            raise ValueError("sandbox.runner='docker' requires a non-empty sandbox.docker_image in policy.")
-        if argv and (Path(argv[0]).is_absolute() or "\\" in argv[0] or "/" in argv[0]):
-            if sandbox_tmp_root is not None:
-                shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
-            raise ValueError(f"Docker sandbox requires container-resolved executable name, got host path: {argv[0]}")
-        ws_mount = str(Path(cwd).resolve())
-        max_procs = int(cfg.get("max_processes", 128))
-        max_mem_mb = int(cfg.get("max_memory_mb", 2048))
-        argv = [
-            "docker",
-            "run",
-            "--rm",
-            "--network=none",
-            "--read-only",
-            "--tmpfs",
-            "/tmp:rw,noexec,nosuid,size=256m",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--pids-limit",
-            str(max_procs),
-            "--memory",
-            f"{max_mem_mb}m",
-            "-e",
-            "PYTHONUTF8=1",
-            "-e",
-            "PYTHONNOUSERSITE=1",
-            "-e",
-            "PYTHONDONTWRITEBYTECODE=1",
-            "-e",
-            "CI=1",
-            "-e",
-            "GIT_TERMINAL_PROMPT=0",
-            "-e",
-            "QWEN_SANDBOXED=1",
-            "-v",
-            f"{ws_mount}:/workspace",
-            "-w",
-            "/workspace",
-            image,
-            *argv,
-        ]
-        sandbox_meta["docker"] = True
-
-    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
-    win_job: _Win32SandboxJob | None = None
-    if sandbox and not use_docker and os.name == "nt":
-        win_job = _Win32SandboxJob(
-            max_processes=int(cfg.get("max_processes", 64)),
-            max_memory_mb=int(cfg.get("max_memory_mb", 4096)),
-        )
-
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
-        "env": run_env,
-        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "creationflags": creationflags,
-    }
-    if sandbox and not use_docker and os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-
-    try:
-        proc = subprocess.Popen(argv, **popen_kwargs)
-        if win_job is not None and win_job.active:
-            assigned = win_job.assign(int(getattr(proc, "_handle", 0)))
-            sandbox_meta["os_job_object"] = assigned
-            sandbox_meta["ui_restrictions"] = bool(assigned and win_job.ui_restricted)
-    except Exception:
-        if win_job is not None:
-            win_job.terminate_and_close()
-        if sandbox_tmp_root is not None:
-            shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
-        raise
+    if not sandbox and env:
+        run_env.update(env)
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(run_cwd),
+        env=run_env,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+    )
+    sandbox_meta = {"enabled": sandbox, "runner": "docker" if sandbox else "none", "docker": sandbox}
 
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
@@ -1334,11 +1141,12 @@ def _run_process_tree(
         t_in.start()
 
     timed_out = False
+    cleanup_error = ""
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        if os.name == "nt":
+        if os.name == "nt" and docker_name is None:
             try:
                 subprocess.run(
                     ["taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
@@ -1349,25 +1157,28 @@ def _run_process_tree(
                 pass
         try:
             proc.kill()
-        except Exception:
-            pass
-        try:
             proc.wait(timeout=5)
         except Exception:
             pass
+        if docker_name is not None:
+            try:
+                removed = subprocess.run(
+                    ["docker", "rm", "--force", docker_name], cwd=str(ROOT_DIR),
+                    env=run_env, capture_output=True, timeout=10, text=True,
+                )
+                if removed.returncode and "no such container" not in removed.stderr.lower():
+                    cleanup_error = f" Verify that Docker container {docker_name} stopped."
+            except (OSError, subprocess.TimeoutExpired):
+                cleanup_error = f" Verify that Docker container {docker_name} stopped."
 
     t_out.join(timeout=5)
     t_err.join(timeout=5)
-    if win_job is not None:
-        win_job.terminate_and_close()
-    if sandbox_tmp_root is not None:
-        shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
 
     stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
     stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
     rc = -1 if timed_out else (proc.returncode if proc.returncode is not None else -1)
     if timed_out:
-        stderr = (stderr + f"\n[Process tree terminated after {timeout}s timeout]").strip()
+        stderr = (stderr + f"\n[Command timed out after {timeout}s.{cleanup_error}]").strip()
 
     return {
         "exit_code": rc,
@@ -1662,16 +1473,7 @@ class WorkspaceToolbox:
                 if not ok:
                     self._audit({"tool": "RunCommand", "command": cmd, "policy_decision": f"deny: {reason}"})
                     return f"ERROR: Command blocked by safety policy: {reason}"
-                exec_target: str | list[str] = (
-                    _parse_direct_argv(
-                        cmd,
-                        self.extra_env,
-                        workspace=self.workspace,
-                        resolve_host_exe=not _is_docker_sandbox(self.sandbox_config),
-                    )
-                    if self.shell_allowlist is not None
-                    else cmd
-                )
+                exec_target = _parse_direct_argv(cmd, resolve_host_exe=False)
                 res = _run_process_tree(
                     exec_target,
                     cwd=self.workspace,
@@ -1991,16 +1793,7 @@ def run_coding_task(
                 "output": f"ERROR: Validation command blocked by safety policy: {reason}",
             }
         else:
-            val_exec: str | list[str] = (
-                _parse_direct_argv(
-                    validation_command,
-                    extra_env,
-                    workspace=ws,
-                    resolve_host_exe=not _is_docker_sandbox(sandbox_config),
-                )
-                if shell_allowlist is not None
-                else validation_command
-            )
+            val_exec = _container_validation_argv(validation_command)
             vr = _run_process_tree(
                 val_exec,
                 cwd=ws,

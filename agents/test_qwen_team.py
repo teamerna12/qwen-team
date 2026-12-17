@@ -533,7 +533,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             policy=qwen_team.load_policy(),
             no_pr=True,
             stop_latch_path=self.stop_path,
-            state={"status": "running", "stage": "publish", "verification_status": "verified", "verified_test_count": 1},
+            state={"status": "running", "stage": "publish", "verification_status": "verified", "verified_test_count": 1, "validation_policy_version": qwen_team.VALIDATION_POLICY_VERSION},
         )
         with mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path):
             res = qwen_team.stage_publish_pr(ctx)
@@ -545,6 +545,15 @@ class TestQwenTeamPipeline(unittest.TestCase):
         (ws / ".qwen-team" / "runs" / "x" / "state.json").write_text("{}", encoding="utf-8")
         porcelain_paths = [p for _, p in qwen_team._list_porcelain_files(ws)]
         self.assertFalse(any(p.startswith(".qwen-team") for p in porcelain_paths))
+
+    def test_pre_upgrade_result_cannot_publish(self) -> None:
+        state = {"verification_status": "verified", "verified_test_count": 1}
+        ctx = mock.Mock(state=state)
+        with mock.patch.object(qwen_team, "_git") as git:
+            result = qwen_team.stage_publish_pr(ctx)
+        git.assert_not_called()
+        self.assertEqual(result["status"], "unverified")
+        self.assertIn("current Docker validation policy", result["reason"])
 
     def test_missing_validation_command_marks_unverified_local_and_post_codex(self) -> None:
         # 1. Local path without validation_command -> Unverified, never publishes
@@ -859,6 +868,7 @@ class TestModelRoutingAndLlamaSwap(unittest.TestCase):
             mock.patch.object(qwen_team, "_detect_plim_contender", return_value={"active": False, "ollama_port_11434": False, "supervisor_detected": False}),
             mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
             mock.patch.object(qwen_team, "STOP_LATCH_PATH", self.tmp / "NO_STOP"),
+            mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": True}),
         ):
             doc = qwen_team.run_doctor(repo, check_remote=False, no_pr=True, local_only=True, lock_path=self.tmp / "no.lock")
         self.assertTrue(doc["ok"], msg=f"Errors: {doc['errors']}")
@@ -987,64 +997,57 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
         self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
 
-    def test_sandboxed_process_strips_host_credentials_and_isolates_home(self) -> None:
-        fake_host_env = {
-            "GITHUB_TOKEN": "ghp_secret_should_not_leak_1234567890",
-            "OPENAI_API_KEY": "sk-proj-secret_should_not_leak_1234567890",
-            "AWS_SECRET_ACCESS_KEY": "aws_secret_should_not_leak",
-        }
-        with mock.patch.dict(os.environ, fake_host_env, clear=False):
-            env, sroot = qwen_agent.build_sandboxed_env(extra_env={"CUSTOM_SAFE": "1", "GH_TOKEN": "nope"})
-            try:
-                self.assertNotIn("GITHUB_TOKEN", env)
-                self.assertNotIn("OPENAI_API_KEY", env)
-                self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
-                self.assertNotIn("GH_TOKEN", env)
-                self.assertEqual(env.get("QWEN_SANDBOXED"), "1")
-                self.assertEqual(env.get("CUSTOM_SAFE"), "1")
-                self.assertEqual(env.get("GIT_CONFIG_NOSYSTEM"), "1")
-                self.assertEqual(env.get("GIT_TERMINAL_PROMPT"), "0")
-                self.assertNotEqual(env.get("HOME"), os.environ.get("HOME"))
-                self.assertNotEqual(env.get("USERPROFILE"), os.environ.get("USERPROFILE"))
-            finally:
-                if sroot is not None:
-                    shutil.rmtree(sroot, ignore_errors=True)
+    def test_missing_docker_policy_fails_before_any_process_starts(self) -> None:
+        configurations = ({"runner": "os"}, {"runner": "env"}, {"runner": "docker", "docker_image": ""})
+        for config in configurations:
+            with self.subTest(config=config), mock.patch("subprocess.Popen") as spawn:
+                with self.assertRaises(ValueError):
+                    qwen_agent._run_process_tree(
+                        ["python", "-m", "unittest"], cwd=self.tmp, sandbox=True, sandbox_config=config,
+                    )
+                self.assertFalse(qwen_agent.check_docker_sandbox(config)["ok"])
+                spawn.assert_not_called()
 
-            # Execute real python subprocess in sandbox mode and verify credentials are absent + OS job object active on Windows
-            probe = qwen_agent._run_process_tree(
-                [sys.executable, "-c", "import os, json; print(json.dumps({'gh': os.getenv('GITHUB_TOKEN'), 'oai': os.getenv('OPENAI_API_KEY'), 'sb': os.getenv('QWEN_SANDBOXED')}))"],
-                cwd=self.tmp,
-                timeout=15,
-                sandbox=True,
-                sandbox_config={"isolate_env": True, "runner": "os"},
+    def test_docker_timeout_removes_container_not_just_the_client(self) -> None:
+        import io
+
+        proc = mock.Mock(pid=123, stdout=io.BytesIO(), stderr=io.BytesIO(), stdin=None, returncode=None)
+        proc.wait.side_effect = [subprocess.TimeoutExpired("docker", 1), 0]
+        with (
+            mock.patch("subprocess.Popen", return_value=proc) as spawn,
+            mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as cleanup,
+        ):
+            res = qwen_agent._run_process_tree(
+                ["python", "-m", "unittest"], cwd=self.tmp, timeout=1, sandbox=True,
+                sandbox_config={"runner": "docker", "docker_image": "local-test-image"},
             )
-            self.assertEqual(probe["exit_code"], 0, msg=probe["stderr"])
-            parsed = json.loads(probe["stdout"].strip())
-            self.assertIsNone(parsed["gh"])
-            self.assertIsNone(parsed["oai"])
-            self.assertEqual(parsed["sb"], "1")
-            self.assertTrue(probe["sandbox_applied"]["env_isolated"])
-            if os.name == "nt":
-                self.assertTrue(probe["sandbox_applied"]["os_job_object"])
-                self.assertTrue(probe["sandbox_applied"]["ui_restrictions"])
+        cmd = spawn.call_args.args[0]
+        self.assertEqual(cleanup.call_args.args[0], ["docker", "rm", "--force", cmd[cmd.index("--name") + 1]])
+        self.assertTrue(res["timed_out"])
+        self.assertNotEqual(res["exit_code"], 0)
 
-        # Real unittest run inside Windows sandbox produces verified test_count >= 1
-        repo, _ = _init_temp_git_repo(self.tmp / "real_unittest", with_origin=False)
-        ut = qwen_agent._run_process_tree(
-            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
-            cwd=repo,
-            timeout=20,
-            sandbox=True,
-            sandbox_config={"isolate_env": True, "runner": "os"},
+    def test_go_evidence_requires_fresh_case_level_results(self) -> None:
+        command = "go test ./..."
+        self.assertEqual(qwen_agent._container_validation_argv(command), ["go", "test", "-json", "-count=1", "./..."])
+        self.assertEqual(
+            qwen_agent._container_validation_argv("go test -json -count=1 ./..."),
+            ["go", "test", "-json", "-count=1", "./..."],
         )
-        self.assertEqual(ut["exit_code"], 0, msg=ut["stderr"])
-        ev = qwen_agent.parse_test_execution_evidence(
-            (ut["stdout"] + "\n" + ut["stderr"]).strip(),
-            ut["exit_code"],
-            command="python -m unittest discover -s tests -v",
+        self.assertFalse(qwen_agent.parse_test_execution_evidence("ok  example/pkg (cached)", 0, command)["verified"])
+        self.assertFalse(qwen_agent.parse_test_execution_evidence("ok  example/pkg 0.012s", 0, command)["verified"])
+        events = [
+            {"Action": "start", "Package": "example/pkg"},
+            {"Action": "run", "Package": "example/pkg", "Test": "TestAdd"},
+            {"Action": "pass", "Package": "example/pkg", "Test": "TestAdd"},
+            {"Action": "pass", "Package": "example/pkg"},
+        ]
+        output = "\n".join(map(json.dumps, events))
+        self.assertEqual(qwen_agent.parse_test_execution_evidence(output, 0, command)["tests_executed"], 1)
+        cached_line = json.dumps({"Action": "output", "Package": "example/pkg", "Output": "ok\texample/pkg\t(cached)\n"})
+        self.assertFalse(qwen_agent.parse_test_execution_evidence(output + "\n" + cached_line, 0, command)["verified"])
+        self.assertFalse(
+            qwen_agent.parse_test_execution_evidence("Ran 1 test in 0.01s\n\nOK (skipped=1)", 0, "python -m unittest")["verified"]
         )
-        self.assertTrue(ev["verified"], msg=ev)
-        self.assertEqual(ev["tests_executed"], 1)
 
     def test_docker_sandbox_resolves_executable_inside_container_and_evidence_parser(self) -> None:
         # Container argv MUST keep bare executable name (never host-resolved path)
@@ -1085,7 +1088,10 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
         self.assertIn("--read-only", cmd)
         self.assertIn("--cap-drop=ALL", cmd)
         self.assertIn("--security-opt=no-new-privileges", cmd)
-        self.assertEqual(cmd[-3:], ["python:3.11-slim", "pytest", "-q"])
+        self.assertIn("--pull=never", cmd)
+        self.assertEqual(cmd[-4:], ["--entrypoint", "pytest", "python:3.11-slim", "-q"])
+        self.assertEqual(cmd[cmd.index("--mount") + 1], f"type=bind,source={self.tmp.resolve()},target=/workspace")
+        self.assertEqual([arg for arg in cmd if arg.startswith("OPENAI_")], [])
 
         # Host path passed directly to docker sandbox MUST be rejected
         with self.assertRaises(ValueError):
