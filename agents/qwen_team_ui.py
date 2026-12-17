@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -85,11 +86,13 @@ DASHBOARD_HTML = """<!doctype html>
     <div id="statusBox" style="font-size:13px;color:var(--muted)">Loading...</div>
     <div class="row">
       <button class="secondary" onclick="runDoctor()">Run Preflight Doctor</button>
+      <button id="btnSandboxOs" class="secondary" onclick="setSandboxRunner('os')">Sandbox: OS</button>
+      <button id="btnSandboxDocker" class="secondary" onclick="setSandboxRunner('docker')">Sandbox: Docker</button>
     </div>
     <form id="sandboxForm">
       <label for="sandboxImage">Approved local Docker image</label>
       <div class="row">
-        <input id="sandboxImage" type="text" placeholder="qwen-team-tests:approved" required spellcheck="false" />
+        <input id="sandboxImage" type="text" placeholder="mcr.microsoft.com/devcontainers/python:3.12" required spellcheck="false" />
         <button id="btnSandboxSave" class="secondary" type="submit">Save Docker image</button>
       </div>
     </form>
@@ -166,8 +169,11 @@ async function pollStatus() {
     const swap = s.llama_swap_running ? ('RUNNING (' + (s.running_models || []).join(', ') + ')') : 'STOPPED';
     const lock = s.gpu_lock && s.gpu_lock.locked ? ('LOCKED by ' + s.gpu_lock.run_id + ' (PID ' + s.gpu_lock.pid + ')') : 'FREE';
     const sbx = s.sandbox || {};
-    const sbxLabel = sbx.runner !== 'docker' ? 'Blocked: Docker is required'
-      : sbx.docker_image ? 'Docker (' + sbx.docker_image + ')' : 'Docker (image not configured)';
+    const sbxRunner = (sbx.runner || 'os').toLowerCase();
+    const isOsRunner = sbxRunner === 'os' || sbxRunner === 'win32_job';
+    const sbxLabel = sbxRunner === 'docker'
+      ? (sbx.docker_image ? 'Docker (' + sbx.docker_image + ')' : 'Docker (image not configured)')
+      : (isOsRunner ? 'OS (Windows Job)' : ('Unsupported (' + sbxRunner + ')'));
     const box = document.getElementById('statusBox');
     box.textContent = '';
     const rows = [
@@ -183,6 +189,12 @@ async function pollStatus() {
       b.textContent = val;
       div.appendChild(b);
       box.appendChild(div);
+    }
+    const btnOs = document.getElementById('btnSandboxOs');
+    const btnDocker = document.getElementById('btnSandboxDocker');
+    if (btnOs && btnDocker) {
+      btnOs.className = isOsRunner ? '' : 'secondary';
+      btnDocker.className = sbxRunner === 'docker' ? '' : 'secondary';
     }
     const image = document.getElementById('sandboxImage');
     if (document.activeElement !== image && image.value === image.defaultValue) {
@@ -272,25 +284,56 @@ async function setStop(active) {
     pollStatus();
   } catch (e) { alert(e.message); }
 }
+function setSandboxBusy(busy) {
+  for (const id of ['btnSandboxOs', 'btnSandboxDocker', 'btnSandboxSave', 'sandboxImage']) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = busy;
+  }
+}
+async function setSandboxRunner(runner) {
+  const msg = document.getElementById('sandboxMsg');
+  const image = document.getElementById('sandboxImage');
+  const payload = { runner };
+  if (runner === 'docker' && image && image.value.trim()) {
+    payload.docker_image = image.value.trim();
+  }
+  setSandboxBusy(true);
+  try {
+    const res = await api('POST', '/api/sandbox', payload);
+    const sbx = res.sandbox || {};
+    if (runner === 'docker' && image && sbx.docker_image !== undefined) {
+      image.defaultValue = sbx.docker_image || '';
+      image.value = image.defaultValue;
+    }
+    document.getElementById('doctorOut').style.display = 'none';
+    msg.style.color = 'var(--ok)';
+    msg.textContent = 'Switched sandbox runner to ' + (sbx.runner || runner).toUpperCase();
+    pollStatus();
+  } catch (e) {
+    msg.style.color = 'var(--err)';
+    msg.textContent = 'Error: ' + e.message;
+  } finally {
+    setSandboxBusy(false);
+  }
+}
 document.getElementById('sandboxForm').addEventListener('submit', async (event) => {
   event.preventDefault();
   const msg = document.getElementById('sandboxMsg');
   const image = document.getElementById('sandboxImage');
-  const button = document.getElementById('btnSandboxSave');
-  button.disabled = true;
+  setSandboxBusy(true);
   try {
     const res = await api('POST', '/api/sandbox', { runner: 'docker', docker_image: image.value.trim() });
     image.defaultValue = res.sandbox.docker_image;
     image.value = image.defaultValue;
     document.getElementById('doctorOut').style.display = 'none';
     msg.style.color = 'var(--ok)';
-    msg.textContent = 'Docker image saved. Run Preflight Doctor before launching.';
+    msg.textContent = 'Docker image saved & switched to DOCKER. Run Preflight Doctor before launching.';
     pollStatus();
   } catch (e) {
     msg.style.color = 'var(--err)';
     msg.textContent = 'Error: ' + e.message;
   } finally {
-    button.disabled = false;
+    setSandboxBusy(false);
   }
 });
 async function runDoctor() {
@@ -599,7 +642,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                         recent = loaded[:20]
                 except Exception:
                     pass
-            policy = qwen_team.load_policy(self.server.policy_path)
+            with self.server.policy_lock:
+                policy = qwen_team.load_policy(self.server.policy_path)
             sbx = policy.get("sandbox") if isinstance(policy.get("sandbox"), dict) else {}
             self._send_json(
                 200,
@@ -610,7 +654,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     "gpu_lock": qwen_agent.inspect_gpu_lock(self.server.lock_path),
                     "stop_latch": self.server.stop_latch_path.exists(),
                     "sandbox": {
-                        "runner": str(sbx.get("runner") or "").strip().lower(),
+                        "runner": str(sbx.get("runner") or "os").strip().lower(),
                         "docker_image": str(sbx.get("docker_image") or "").strip(),
                     },
                     "recent_runs": recent,
@@ -670,23 +714,44 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/sandbox":
-            runner = str(body.get("runner") or "").strip().lower()
-            if runner != "docker":
-                self._send_json(400, {"error": "Docker sandbox is required; host execution is disabled"})
+            raw_runner = body.get("runner")
+            runner = raw_runner.strip().lower() if isinstance(raw_runner, str) else ""
+            if runner not in ("os", "docker"):
+                self._send_json(400, {"error": "sandbox.runner must be 'os' or 'docker'"})
                 return
-            image = body.get("docker_image")
-            if not isinstance(image, str) or not image.strip():
-                self._send_json(400, {"error": "sandbox.docker_image must name an approved local image"})
-                return
+            img_clean: str | None = None
+            if "docker_image" in body:
+                image = body.get("docker_image")
+                if not isinstance(image, str):
+                    self._send_json(400, {"error": "sandbox.docker_image must be a string"})
+                    return
+                img_clean = image.strip()
+                if not img_clean or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]*", img_clean):
+                    self._send_json(400, {"error": "sandbox.docker_image must name an approved local image"})
+                    return
+            with self.server.policy_lock:
+                policy = qwen_team.load_policy(self.server.policy_path)
+                current = policy.get("sandbox")
+                candidate = dict(current) if isinstance(current, dict) else {}
+            if img_clean is not None:
+                candidate["docker_image"] = img_clean
+            candidate["runner"] = runner
+            if runner == "docker":
+                if not str(candidate.get("docker_image") or "").strip():
+                    self._send_json(400, {"error": "sandbox.docker_image must name an approved local image"})
+                    return
+                # Probe Docker readiness outside policy_lock so GET /api/status polls never stall.
+                readiness = qwen_agent.check_docker_sandbox(candidate)
+                if not readiness["ok"]:
+                    self._send_json(400, {"error": readiness["error"]})
+                    return
             with self.server.policy_lock:
                 policy = qwen_team.load_policy(self.server.policy_path)
                 current = policy.get("sandbox")
                 sbx = dict(current) if isinstance(current, dict) else {}
-                sbx.update(runner="docker", docker_image=image.strip())
-                readiness = qwen_agent.check_docker_sandbox(sbx)
-                if not readiness["ok"]:
-                    self._send_json(400, {"error": readiness["error"]})
-                    return
+                if img_clean is not None:
+                    sbx["docker_image"] = img_clean
+                sbx["runner"] = runner
                 policy["sandbox"] = sbx
                 try:
                     qwen_team.atomic_write_json(self.server.policy_path, policy)
@@ -702,6 +767,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Missing cwd"})
                 return
             local_only, no_pr = self._resolve_opt_in_flags(body)
+            with self.server.policy_lock:
+                effective_policy = qwen_team.load_policy(self.server.policy_path)
             res = qwen_team.run_doctor(
                 cwd,
                 check_remote=not no_pr,
@@ -710,7 +777,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 local_only=local_only,
                 no_pr=no_pr,
                 lock_path=self.server.lock_path,
-                policy=qwen_team.load_policy(self.server.policy_path),
+                policy=effective_policy,
             )
             self._send_json(200, res)
             return

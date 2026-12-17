@@ -1,8 +1,9 @@
 {
   "version": 2,
   "sandbox": {
-    "runner": "docker",
-    "docker_image": "",
+    "isolate_env": true,
+    "runner": "os",
+    "docker_image": "mcr.microsoft.com/devcontainers/python:3.12",
     "max_processes": 64,
     "max_memory_mb": 4096
   },

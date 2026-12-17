@@ -554,7 +554,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             result = qwen_team.stage_publish_pr(ctx)
         git.assert_not_called()
         self.assertEqual(result["status"], "unverified")
-        self.assertIn("current Docker validation policy", result["reason"])
+        self.assertIn("current validation policy", result["reason"])
 
     def test_missing_validation_command_marks_unverified_local_and_post_codex(self) -> None:
         # 1. Local path without validation_command -> Unverified, never publishes
@@ -1008,7 +1008,7 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
         self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"ok": True})
 
     def test_missing_docker_policy_fails_before_any_process_starts(self) -> None:
-        configurations = ({"runner": "os"}, {"runner": "env"}, {"runner": "docker", "docker_image": ""})
+        configurations = ({"runner": "env"}, {"runner": "docker", "docker_image": ""})
         for config in configurations:
             with self.subTest(config=config), mock.patch("subprocess.Popen") as spawn:
                 with self.assertRaises(ValueError):
@@ -1017,6 +1017,30 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
                     )
                 self.assertFalse(qwen_agent.check_docker_sandbox(config)["ok"])
                 spawn.assert_not_called()
+        # OS sandbox runner is supported and passes check_sandbox without requiring Docker
+        self.assertTrue(qwen_agent.check_sandbox({"runner": "os"})["ok"])
+        self.assertFalse(qwen_agent.check_sandbox({"runner": "os", "max_processes": 0})["ok"])
+
+    def test_os_sandbox_strips_secrets_and_isolates_env_and_job(self) -> None:
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-secret-value", "GITHUB_TOKEN": "ghp_secret"}, clear=False):
+            res = qwen_agent._run_process_tree(
+                [sys.executable, "-c", "import os, json; print(json.dumps({'oa': os.getenv('OPENAI_API_KEY'), 'gh': os.getenv('GITHUB_TOKEN'), 'sbx': os.getenv('QWEN_SANDBOXED'), 'home': os.getenv('HOME')}))"],
+                cwd=self.tmp,
+                timeout=15,
+                sandbox=True,
+                sandbox_config={"runner": "os", "isolate_env": True, "max_processes": 32, "max_memory_mb": 1024},
+            )
+        self.assertEqual(res["exit_code"], 0)
+        out = json.loads(res["stdout"].strip())
+        self.assertIsNone(out["oa"])
+        self.assertIsNone(out["gh"])
+        self.assertEqual(out["sbx"], "1")
+        self.assertIn("qwen_sandbox_", out["home"])
+        self.assertFalse(Path(out["home"]).exists())
+        self.assertTrue(res["sandbox_applied"]["env_isolated"])
+        self.assertFalse(res["sandbox_applied"]["docker"])
+        if os.name == "nt":
+            self.assertTrue(res["sandbox_applied"]["os_job_object"])
 
     def test_docker_preflight_checks_linux_engine_and_local_image_without_pull(self) -> None:
         config = {"runner": "docker", "docker_image": "local-test:approved"}
@@ -1061,6 +1085,9 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
             qwen_agent._container_validation_argv("go test -json -count=1 ./..."),
             ["go", "test", "-json", "-count=1", "./..."],
         )
+        for bad_go in ("go test --count=0 ./...", "go test --json=false ./...", "go test --args -v"):
+            with self.subTest(bad_go=bad_go), self.assertRaises(ValueError):
+                qwen_agent._container_validation_argv(bad_go)
         self.assertFalse(qwen_agent.parse_test_execution_evidence("ok  example/pkg (cached)", 0, command)["verified"])
         self.assertFalse(qwen_agent.parse_test_execution_evidence("ok  example/pkg 0.012s", 0, command)["verified"])
         events = [
@@ -1314,9 +1341,10 @@ class TestWebUISecurity(unittest.TestCase):
         code, html = _no_proxy_request(f"{self.base}/")
         self.assertEqual(code, 200)
         self.assertIn('id="sandboxImage"', html)
-        self.assertNotIn('id="btnSandboxOs"', html)
+        self.assertIn('id="btnSandboxOs"', html)
+        self.assertIn('id="btnSandboxDocker"', html)
 
-        for runner, image in (("os", "local-test:approved"), ("podman", ""), ("docker", ""), ("docker", ["bad"])):
+        for runner, image in (("podman", ""), ("docker", ""), ("docker", ["bad"])):
             with self.subTest(runner=runner, image=image):
                 code, _ = _no_proxy_request(
                     endpoint, method="POST", headers=headers, body={"runner": runner, "docker_image": image},
@@ -1353,16 +1381,34 @@ class TestWebUISecurity(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(doctor.call_args.kwargs["policy"]["sandbox"], sandbox)
 
-        # Failed updates cannot replace a working image or turn on host execution.
+        # Failed Docker image updates cannot replace a working image.
         with mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": False, "error": "image missing"}):
             code, body = _no_proxy_request(
                 endpoint, method="POST", headers=headers, body={"runner": "docker", "docker_image": "missing:latest"},
             )
         self.assertEqual(code, 400)
         self.assertIn("image missing", body)
-        code, _ = _no_proxy_request(endpoint, method="POST", headers=headers, body={"runner": "os"})
-        self.assertEqual(code, 400)
         self.assertEqual(json.loads(self.policy_path.read_text(encoding="utf-8"))["sandbox"], sandbox)
+
+        # Switching back to OS sandbox succeeds and keeps docker_image intact.
+        code, body = _no_proxy_request(endpoint, method="POST", headers=headers, body={"runner": "os"})
+        self.assertEqual(code, 200)
+        sbx_os = json.loads(body)["sandbox"]
+        self.assertEqual(sbx_os["runner"], "os")
+        self.assertEqual(sbx_os["docker_image"], "local-test:approved")
+
+        # Reject malformed docker_image even when runner is 'os'.
+        code, _ = _no_proxy_request(endpoint, method="POST", headers=headers, body={"runner": "os", "docker_image": "bad;rm -rf /"})
+        self.assertEqual(code, 400)
+
+        # Toggling back to 'docker' without resending docker_image reuses saved image.
+        with mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": True}) as check2:
+            code, body = _no_proxy_request(endpoint, method="POST", headers=headers, body={"runner": "docker"})
+        self.assertEqual(code, 200)
+        sbx_dk = json.loads(body)["sandbox"]
+        self.assertEqual(sbx_dk["runner"], "docker")
+        self.assertEqual(sbx_dk["docker_image"], "local-test:approved")
+        check2.assert_called_once_with(sbx_dk)
 
 
 if __name__ == "__main__":

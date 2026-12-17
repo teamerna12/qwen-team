@@ -61,7 +61,8 @@ VALIDATION_POLICY_VERSION = 2
 DEFAULT_POLICY: dict[str, Any] = {
     "version": 2,
     "sandbox": {
-        "runner": "docker",
+        "isolate_env": True,
+        "runner": "os",
         "docker_image": "",
         "max_processes": 64,
         "max_memory_mb": 4096,
@@ -463,7 +464,7 @@ def run_doctor(
         errors.append(f"Workspace directory does not exist: {ws}")
 
     effective_policy = load_policy() if policy is None else policy
-    sandbox = qwen_agent.check_docker_sandbox(effective_policy.get("sandbox", {}))
+    sandbox = qwen_agent.check_sandbox(effective_policy.get("sandbox", {}))
     checks["sandbox"] = sandbox
     if not sandbox["ok"]:
         errors.append(sandbox["error"])
@@ -1713,7 +1714,12 @@ def stage_codex_escalate(
             val_out = f"Unverified: '{val_cmd}' is not a recognized test runner."
             evidence = {"verified": False, "tests_executed": 0, "runner_detected": "non_test_command", "reason": val_out}
         else:
-            val_exec = qwen_agent._container_validation_argv(val_cmd)
+            val_exec = qwen_agent._container_validation_argv(
+                val_cmd,
+                env=ctx.extra_env,
+                workspace=ctx.workspace_dir,
+                resolve_host_exe=not qwen_agent._is_docker_sandbox(ctx.policy.get("sandbox")),
+            )
             vr = qwen_agent._run_process_tree(
                 val_exec,
                 cwd=ctx.workspace_dir,
@@ -1859,7 +1865,7 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
     ctx.state["stage"] = "publish"
     ctx.save_state()
 
-    # Pre-upgrade verification is not evidence under the Docker-only policy.
+    # Pre-upgrade verification is not evidence under the current validation policy.
     if (
         ctx.state.get("validation_policy_version") != VALIDATION_POLICY_VERSION
         or ctx.state.get("verification_status") != "verified"
@@ -1867,7 +1873,7 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
     ):
         return _unverified_run(
             ctx,
-            "Unverified: refused to publish without a passing test under the current Docker validation policy. "
+            "Unverified: refused to publish without a passing test under the current validation policy. "
             "Start a new run if this result predates the policy.",
         )
 
