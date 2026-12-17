@@ -1111,6 +1111,7 @@ class TestWebUISecurity(unittest.TestCase):
         self.lock_path = self.tmp / ".gpu.lock"
         self.stop_path = self.tmp / "STOP"
         self.recent_path = self.tmp / ".recent.json"
+        self.policy_path = self.tmp / "policy.json"
         self.token = "test-secret-token-123456"
         self.srv = qwen_team_ui.create_server(
             host="127.0.0.1",
@@ -1119,6 +1120,7 @@ class TestWebUISecurity(unittest.TestCase):
             lock_path=self.lock_path,
             stop_latch_path=self.stop_path,
             recent_runs_path=self.recent_path,
+            policy_path=self.policy_path,
         )
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
@@ -1270,6 +1272,50 @@ class TestWebUISecurity(unittest.TestCase):
         self.assertEqual(items[0]["run_id"], resp["run_id"])
         self.assertEqual(items[0]["status"], "failed")
         self.assertIn("not a git repository", items[0]["error"])
+
+    def test_ui_sandbox_toggle(self) -> None:
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+
+        code, html = _no_proxy_request(f"{self.base}/")
+        self.assertEqual(code, 200)
+        self.assertIn('id="btnSandboxOs"', html)
+        self.assertIn('id="btnSandboxDocker"', html)
+
+        # Switching to docker without docker_image configured -> 400
+        code, body = _no_proxy_request(f"{self.base}/api/sandbox", method="POST", headers=headers, body={"runner": "docker"})
+        self.assertEqual(code, 400)
+        self.assertIn("docker_image", body)
+
+        # Invalid runner -> 400
+        code, _ = _no_proxy_request(f"{self.base}/api/sandbox", method="POST", headers=headers, body={"runner": "podman"})
+        self.assertEqual(code, 400)
+
+        # Switch to docker with image -> 200 and persisted
+        code, body = _no_proxy_request(
+            f"{self.base}/api/sandbox",
+            method="POST",
+            headers=headers,
+            body={"runner": "docker", "docker_image": "mcr.microsoft.com/devcontainers/python:3.12"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["sandbox"]["runner"], "docker")
+
+        with (
+            mock.patch.object(qwen_agent, "_query_gpu_vram", return_value={}),
+            mock.patch.object(qwen_agent, "get_llama_swap_running_models", return_value=[]),
+        ):
+            code, st_body = _no_proxy_request(f"{self.base}/api/status")
+            self.assertEqual(code, 200)
+            st = json.loads(st_body)
+            self.assertEqual(st["sandbox"]["runner"], "docker")
+            self.assertEqual(st["sandbox"]["docker_image"], "mcr.microsoft.com/devcontainers/python:3.12")
+
+        # Switch back to os -> 200 and keeps docker_image intact
+        code, body = _no_proxy_request(f"{self.base}/api/sandbox", method="POST", headers=headers, body={"runner": "os"})
+        self.assertEqual(code, 200)
+        sbx = json.loads(body)["sandbox"]
+        self.assertEqual(sbx["runner"], "os")
+        self.assertEqual(sbx["docker_image"], "mcr.microsoft.com/devcontainers/python:3.12")
 
 
 if __name__ == "__main__":

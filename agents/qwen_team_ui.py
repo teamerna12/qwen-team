@@ -85,7 +85,10 @@ DASHBOARD_HTML = """<!doctype html>
     <div id="statusBox" style="font-size:13px;color:var(--muted)">Loading...</div>
     <div class="row">
       <button class="secondary" onclick="runDoctor()">Run Preflight Doctor</button>
+      <button id="btnSandboxOs" class="secondary" onclick="setSandboxRunner('os')">Sandbox: OS</button>
+      <button id="btnSandboxDocker" class="secondary" onclick="setSandboxRunner('docker')">Sandbox: Docker</button>
     </div>
+    <div id="sandboxMsg" style="margin-top:6px;font-size:12px;color:var(--muted)"></div>
     <pre id="doctorOut" style="display:none;margin-top:10px"></pre>
   </section>
 
@@ -157,12 +160,16 @@ async function pollStatus() {
     const v = s.vram || {};
     const swap = s.llama_swap_running ? ('RUNNING (' + (s.running_models || []).join(', ') + ')') : 'STOPPED';
     const lock = s.gpu_lock && s.gpu_lock.locked ? ('LOCKED by ' + s.gpu_lock.run_id + ' (PID ' + s.gpu_lock.pid + ')') : 'FREE';
+    const sbx = s.sandbox || {};
+    const sbxRunner = (sbx.runner || 'os').toLowerCase();
+    const sbxLabel = sbxRunner === 'docker' ? ('DOCKER (' + (sbx.docker_image || 'no image') + ')') : 'OS (Windows Job)';
     const box = document.getElementById('statusBox');
     box.textContent = '';
     const rows = [
       ['GPU: ', `${v.gpu || 'n/a'} — ${v.used_mib || 0} / ${v.total_mib || 0} MiB (free ${v.free_mib || 0} MiB)`],
       ['llama-swap: ', swap],
       ['GPU Lock: ', lock],
+      ['Sandbox: ', sbxLabel],
     ];
     for (const [label, val] of rows) {
       const div = document.createElement('div');
@@ -171,6 +178,12 @@ async function pollStatus() {
       b.textContent = val;
       div.appendChild(b);
       box.appendChild(div);
+    }
+    const btnOs = document.getElementById('btnSandboxOs');
+    const btnDocker = document.getElementById('btnSandboxDocker');
+    if (btnOs && btnDocker) {
+      btnOs.className = sbxRunner === 'os' ? '' : 'secondary';
+      btnDocker.className = sbxRunner === 'docker' ? '' : 'secondary';
     }
     const sb = document.getElementById('stopBadge');
     sb.textContent = s.stop_latch ? 'STOP: ACTIVE' : 'STOP: OFF';
@@ -255,6 +268,19 @@ async function setStop(active) {
     pollStatus();
   } catch (e) { alert(e.message); }
 }
+async function setSandboxRunner(runner) {
+  const msg = document.getElementById('sandboxMsg');
+  try {
+    const res = await api('POST', '/api/sandbox', { runner });
+    const sbx = res.sandbox || {};
+    msg.style.color = 'var(--ok)';
+    msg.textContent = 'Switched sandbox runner to ' + (sbx.runner || runner).toUpperCase();
+    pollStatus();
+  } catch (e) {
+    msg.style.color = 'var(--err)';
+    msg.textContent = 'Error: ' + e.message;
+  }
+}
 async function runDoctor() {
   const cwd = document.getElementById('cwdInput').value.trim();
   const enable_codex = document.getElementById('enableCodexChk').checked;
@@ -324,6 +350,7 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         lock_path: Path = qwen_team.GPU_LOCK_PATH,
         stop_latch_path: Path = qwen_team.STOP_LATCH_PATH,
         recent_runs_path: Path = qwen_team.RECENT_RUNS_PATH,
+        policy_path: Path = qwen_team.POLICY_PATH,
     ):
         self.bound_host = server_address[0]
         self.ui_token = ui_token
@@ -331,7 +358,9 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         self.lock_path = lock_path
         self.stop_latch_path = stop_latch_path
         self.recent_runs_path = recent_runs_path
+        self.policy_path = policy_path
         self.launch_lock = threading.Lock()
+        self.policy_lock = threading.Lock()
         self.active_proc: subprocess.Popen[Any] | None = None
         self._vram_cache: tuple[float, dict[str, Any]] = (0.0, {})
         super().__init__(server_address, QwenTeamUIHandler)
@@ -558,6 +587,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                         recent = loaded[:20]
                 except Exception:
                     pass
+            policy = qwen_team.load_policy(self.server.policy_path)
+            sbx = policy.get("sandbox") if isinstance(policy.get("sandbox"), dict) else {}
             self._send_json(
                 200,
                 {
@@ -566,6 +597,10 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     "running_models": swap_models or [],
                     "gpu_lock": qwen_agent.inspect_gpu_lock(self.server.lock_path),
                     "stop_latch": self.server.stop_latch_path.exists(),
+                    "sandbox": {
+                        "runner": str(sbx.get("runner") or "os").strip().lower(),
+                        "docker_image": str(sbx.get("docker_image") or "").strip(),
+                    },
                     "recent_runs": recent,
                 },
             )
@@ -620,6 +655,32 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/stop":
             qwen_team.atomic_write_text(self.server.stop_latch_path, f"STOP set via UI at {qwen_team._utc_now()}\n")
             self._send_json(200, {"stop_latch": True})
+            return
+
+        if parsed.path == "/api/sandbox":
+            runner = str(body.get("runner") or "").strip().lower()
+            if runner not in ("os", "docker"):
+                self._send_json(400, {"error": "sandbox.runner must be 'os' or 'docker'"})
+                return
+            with self.server.policy_lock:
+                policy = qwen_team.load_policy(self.server.policy_path)
+                sbx = dict(policy.get("sandbox") or {})
+                if "docker_image" in body:
+                    img = str(body.get("docker_image") or "").strip()
+                    if img and (any(ch.isspace() for ch in img) or img.startswith("-")):
+                        self._send_json(400, {"error": "Invalid sandbox.docker_image"})
+                        return
+                    sbx["docker_image"] = img
+                if runner == "docker" and not str(sbx.get("docker_image") or "").strip():
+                    self._send_json(400, {"error": "sandbox.docker_image must be set before switching runner to 'docker'"})
+                    return
+                sbx["runner"] = runner
+                policy["sandbox"] = sbx
+                qwen_team.atomic_write_text(
+                    self.server.policy_path,
+                    json.dumps(policy, indent=2, ensure_ascii=False) + "\n",
+                )
+            self._send_json(200, {"sandbox": sbx})
             return
 
         if parsed.path == "/api/doctor":
@@ -787,6 +848,7 @@ def create_server(
     lock_path: Path = qwen_team.GPU_LOCK_PATH,
     stop_latch_path: Path = qwen_team.STOP_LATCH_PATH,
     recent_runs_path: Path = qwen_team.RECENT_RUNS_PATH,
+    policy_path: Path = qwen_team.POLICY_PATH,
 ) -> QwenTeamUIServer:
     ui_token = token or secrets.token_hex(32)
     return QwenTeamUIServer(
@@ -796,6 +858,7 @@ def create_server(
         lock_path=lock_path,
         stop_latch_path=stop_latch_path,
         recent_runs_path=recent_runs_path,
+        policy_path=policy_path,
     )
 
 

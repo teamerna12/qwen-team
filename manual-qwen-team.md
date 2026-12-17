@@ -66,11 +66,14 @@
 - ปุ่มสีแดง **`Emergency STOP`** = กดเมื่ออยากสั่งหยุด AI ทันที (AI จะหยุดเมื่อจบขั้นตอนย่อยที่กำลังทำอยู่)
 - ปุ่มสีเทา **`Clear STOP`** = กดปลดเบรกเมื่อพร้อมให้ AI กลับมาทำงานใหม่
 
-### ส่วนที่ 2: กล่อง `Runtime & GPU Status` (ดูสุขภาพเครื่อง)
-- แสดงพื้นที่การ์ดจอ (VRAM), สถานะของ `llama-swap`, และสถานะการล็อกการ์ดจอ (`GPU Lock: FREE` แปลว่าว่าง พร้อมรับงาน)
+### ส่วนที่ 2: กล่อง `Runtime & GPU Status` (ดูสุขภาพเครื่องและสลับ Sandbox)
+- แสดงพื้นที่การ์ดจอ (VRAM), สถานะของ `llama-swap`, สถานะการล็อกการ์ดจอ (`GPU Lock: FREE` แปลว่าว่าง พร้อมรับงาน), และโหมด **Sandbox** ที่กำลังใช้งาน (`OS (Windows Job)` หรือ `DOCKER (<image>)`)
 - ปุ่ม **`Run Preflight Doctor`**: แนะนำให้กดเช็ก 1 ครั้งก่อนสั่งงานจริง
   - ถ้าผลออกมาเป็น `"ok": true` แปลว่าทุกอย่างพร้อมลุย!
   - ถ้า `"ok": false` ให้ดูข้อความในช่อง `"errors"` (ดูวิธีแก้ในหัวข้อที่ 6)
+- ปุ่ม **`Sandbox: OS`** / **`Sandbox: Docker`**: กดสลับโหมด Sandbox ได้ทันทีจากหน้าเว็บ (ปุ่มสีน้ำเงินคือโหมดที่ใช้อยู่ และจะบันทึกลง `qwen-team-policy.json` ให้อัตโนมัติ)
+  - **`OS` (ค่าเริ่มต้น)**: ใช้ Windows Job Object + แยก `HOME`/`TEMP` + ตัด credentials — รันได้กับทุกภาษาและใช้ `.venv` / `node_modules` บน Windows ได้ทันที
+  - **`Docker`**: รันคำสั่งเทสใน Linux container แบบตัดเน็ต 100% (`--network=none --read-only --cap-drop=ALL`) — ต้องเปิด Rancher Desktop (โหมด `dockerd (moby)`) หรือ Docker Linux containers ค้างไว้ และตั้ง `sandbox.docker_image` ใน `qwen-team-policy.json` (ปัจจุบันตั้งเป็น `mcr.microsoft.com/devcontainers/python:3.12`)
 
 ### ส่วนที่ 3: กล่อง `Launch New Run` (ช่องสั่งงาน AI)
 กรอกแค่ 2 ช่องหลัก แล้วกดปุ่ม:
