@@ -882,6 +882,115 @@ class TestModelRoutingAndLlamaSwap(unittest.TestCase):
         self.assertIn("approved image not available locally", blocked["errors"])
 
 
+class TestContextBudget(unittest.TestCase):
+    def test_llama_swap_uses_actual_slot_for_requested_alias(self) -> None:
+        with mock.patch.object(qwen_agent, "_http_json", return_value={"default_generation_settings": {"n_ctx": 98_304}}) as http:
+            budget = qwen_agent._ContextBudget(
+                "http://127.0.0.1:8080/v1", "Qwen4-35B-A3B", {"llama_swap": True}, 8192,
+            )
+        http.assert_called_once_with("http://127.0.0.1:8080/upstream/Qwen4-35B-A3B/props", timeout=2)
+        self.assertEqual((budget.ctx_tokens, budget.source), (98_304, "runtime"))
+        self.assertLess(budget.input_tokens, 98_304 - 8192)
+
+    def test_uses_live_tokenizer_only_near_budget_with_tool_schema(self) -> None:
+        budget = qwen_agent._ContextBudget("http://localhost:8080/v1", "custom", {"n_ctx": 2048}, 256)
+        messages = [{"role": "user", "content": "ก" * 500}]
+        tools = [{"type": "function"}]
+        with mock.patch.object(qwen_agent, "_http_json", side_effect=[{"prompt": "rendered"}, {"tokens": [1] * 750}]) as http:
+            self.assertTrue(budget.fits(messages, tools))
+        self.assertEqual(
+            [call.args[0].rsplit("/", 1)[1] for call in http.call_args_list], ["apply-template", "tokenize"],
+        )
+        self.assertEqual(http.call_args_list[0].kwargs["payload"], {"messages": messages, "tools": tools})
+        self.assertTrue(budget.fits([{"role": "user", "content": "small"}], None))
+
+    def test_missing_metadata_and_tokenizer_use_conservative_fallback(self) -> None:
+        with mock.patch.object(qwen_agent, "_http_json", side_effect=OSError("unsupported")):
+            budget = qwen_agent._ContextBudget("http://localhost/v1", "Qwen3.8-Flash-Next", {"llama_swap": True}, 4096)
+            self.assertEqual((budget.ctx_tokens, budget.source), (65536, "fallback"))
+            messages = [{"role": "user", "content": "ก" * 30_000}]
+            with self.assertRaisesRegex(RuntimeError, "Split the task"):
+                budget.prepare(messages)
+            self.assertEqual(messages[0]["content"], "ก" * 30_000)
+
+    def test_compaction_retains_tool_protocol_path_and_latest_output(self) -> None:
+        messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "task"}]
+        for i in range(5):
+            call_id = f"read-{i}"
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{"id": call_id, "function": {
+                    "name": "Read", "arguments": json.dumps({"path": f"src/{i}.py", "start_line": 10}),
+                }}]},
+                {"role": "tool", "tool_call_id": call_id, "content": ("HEAD" + "x" * 3800 + "TAIL") if i == 0 else f"output-{i}"},
+            ])
+        budget = qwen_agent._ContextBudget("http://localhost/v1", "custom", {"n_ctx": 4096}, 512)
+        with mock.patch.object(qwen_agent, "_http_json", side_effect=OSError("unsupported")):
+            budget.prepare(messages)
+        self.assertIn("src/0.py", messages[3]["content"])
+        self.assertIn("HEAD", messages[3]["content"])
+        self.assertTrue(messages[3]["content"].endswith("TAIL"))
+        self.assertEqual(messages[3]["tool_call_id"], "read-0")
+        self.assertEqual(messages[-1]["content"], "output-4")
+        self.assertEqual(budget.compacted, 1)
+
+    def test_agent_keeps_large_tool_output_on_wide_slot(self) -> None:
+        result = "large context " + "x" * 145_000
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(qwen_agent, "get_status", return_value={"n_ctx": 262144}),
+            mock.patch.object(qwen_agent.WorkspaceToolbox, "execute", return_value=result),
+            mock.patch.object(qwen_agent, "_call_chat") as chat,
+            mock.patch.object(qwen_agent, "_http_json") as http,
+        ):
+            seen = []
+            def reply(**kwargs: Any) -> dict[str, Any]:
+                seen.append([dict(message) for message in kwargs["messages"]])
+                message = {"tool_calls": [
+                    {"id": "read", "type": "function", "function": {"name": "Read", "arguments": '{"path":"a.py"}'}},
+                ]} if len(seen) == 1 else {"content": "finished"}
+                return {"choices": [{"message": message}]}
+            chat.side_effect = reply
+            report = qwen_agent.run_coding_task("review", tmp, auto_start=False, model="Qwen4-35B-A3B")
+        self.assertEqual(seen[1][-1]["content"], result)
+        self.assertEqual(report["context_budget"]["compacted_payloads"], 0)
+        http.assert_not_called()
+
+
+    def test_context_overflow_retries_once_without_reexecuting_tools(self) -> None:
+        import io
+
+        overflow = urllib.error.HTTPError(
+            "http://localhost/v1/chat/completions", 400, "Bad Request", None,
+            io.BytesIO(b'{"error":{"type":"exceed_context_size"}}'),
+        )
+        tool_turn = {"choices": [{"message": {"tool_calls": [
+            {"id": "read-1", "function": {"name": "Read", "arguments": '{"path":"main.py"}'}},
+        ]}}]}
+        finished = {"choices": [{"message": {"content": "finished"}}]}
+        seen = []
+        def reply(**kwargs: Any) -> dict[str, Any]:
+            seen.append([dict(message) for message in kwargs["messages"]])
+            if len(seen) == 1:
+                return tool_turn
+            if len(seen) == 2:
+                raise overflow
+            return finished
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(qwen_agent, "get_status", return_value={"n_ctx": 65536}),
+            mock.patch.object(qwen_agent.WorkspaceToolbox, "execute", return_value="x" * 6000) as tool,
+            mock.patch.object(qwen_agent, "_call_chat", side_effect=reply),
+        ):
+            report = qwen_agent.run_coding_task("review", tmp, auto_start=False)
+        tool.assert_called_once()
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(seen[1][-1]["content"]), 6000)
+        self.assertIn("main.py", seen[2][-1]["content"])
+        self.assertEqual(seen[2][-1]["tool_call_id"], "read-1")
+        self.assertEqual(report["summary"], "finished")
+
+
 class TestSecurityAndContainmentGuards(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="qwen_sec_test_"))

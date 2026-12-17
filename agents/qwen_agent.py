@@ -143,8 +143,14 @@ RULES:
 7. When finished, call `done` with a concise, factual summary (files changed, checks run, results).
 """
 
-COMPACTION_CHAR_THRESHOLD = 140_000
-COMPACTION_KEEP_RECENT_TOOLS = 4
+CONTEXT_FALLBACK_TOKENS = {
+    "qwen4-35b-a3b": 65_536,  # Standalone Qwen4 can launch at 64K when VRAM is tight.
+    "qwen3.8-flash-next": 65_536,
+    "qwen3.8-27b": 131_072,
+}
+CONTEXT_UNKNOWN_TOKENS = 32_768
+CONTEXT_TOOL_PREVIEW_CHARS = 480
+CONTEXT_TOOL_MARKER = "[Earlier tool result; excerpt only. Re-read the source if needed.]"
 
 
 def is_unc_path(raw_path: str | Path) -> bool:
@@ -1841,36 +1847,114 @@ def _resolve_active_model(
     return status.get("model_alias") or DEFAULT_MODEL
 
 
-def _compact_tool_messages(messages: list[dict[str, Any]], keep_recent: int = COMPACTION_KEEP_RECENT_TOOLS) -> int:
-    """Compact older role=='tool' contents and large assistant Write/Edit tool_call args in-place."""
-    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+def _compact_tool_messages(messages: list[dict[str, Any]], keep_recent: int) -> int:
+    """Replace old large payloads with bounded excerpts without breaking tool-call pairs."""
+    tool_indices = [i for i, message in enumerate(messages) if message["role"] == "tool"]
+    old_indices = tool_indices[:max(0, len(tool_indices) - keep_recent)]
+    if not old_indices:
+        return 0
+    calls_by_id = {
+        call["id"]: call["function"]
+        for message in messages for call in message.get("tool_calls", [])
+        if "id" in call and isinstance(call.get("function"), dict)
+    }
     compacted = 0
-    if len(tool_indices) > keep_recent:
-        cutoff = tool_indices[-keep_recent] if keep_recent > 0 else len(messages)
-        for idx in tool_indices[:-keep_recent] if keep_recent > 0 else tool_indices:
-            content = messages[idx].get("content") or ""
-            if content != "[compacted earlier tool output — re-read file if needed]":
-                messages[idx]["content"] = "[compacted earlier tool output — re-read file if needed]"
-                compacted += 1
-        for idx in range(cutoff):
-            m = messages[idx]
-            if m.get("role") == "assistant" and m.get("tool_calls"):
-                for tc in m["tool_calls"]:
-                    fn = (tc.get("function") or {}).get("name")
-                    raw_args = (tc.get("function") or {}).get("arguments") or ""
-                    if fn in ("Write", "Edit") and len(raw_args) > 1000:
-                        tc["function"]["arguments"] = json.dumps({"compacted": True, "tool": fn})
-                        compacted += 1
+    for i in old_indices:
+        message = messages[i]
+        content = message.get("content") or ""
+        call = calls_by_id.get(message.get("tool_call_id"), {})
+        name = call.get("name", "tool")
+        try:
+            args = json.loads(call.get("arguments") or "{}")
+        except (ValueError, TypeError):
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        source = {
+            key: str(args[key])[:180]
+            for key in ("path", "start_line", "end_line", "pattern", "command")
+            if key in args
+        }
+        if len(content) > CONTEXT_TOOL_PREVIEW_CHARS and not content.startswith(CONTEXT_TOOL_MARKER):
+            half = CONTEXT_TOOL_PREVIEW_CHARS // 2
+            label = f"{name} {json.dumps(source, ensure_ascii=False)}" if source else name
+            message["content"] = f"{CONTEXT_TOOL_MARKER} {label}\n{content[:half]}\n…\n{content[-half:]}"
+            compacted += 1
+        if name in ("Write", "Edit") and len(call.get("arguments") or "") > 1000:
+            call["arguments"] = json.dumps({"path": source.get("path", ""), "earlier_payload_omitted": True})
+            compacted += 1
     return compacted
 
 
-def _messages_char_len(messages: list[dict[str, Any]]) -> int:
-    total = 0
-    for m in messages:
-        total += len(str(m.get("content") or ""))
-        if m.get("tool_calls"):
-            total += len(json.dumps(m["tool_calls"], ensure_ascii=False))
-    return total
+class _ContextBudget:
+    """Per request/agent lifetime; use actual slot capacity on a local llama server."""
+    def __init__(self, base_url: str, alias: str, status: dict[str, Any], max_tokens: int):
+        self.ctx_tokens = CONTEXT_FALLBACK_TOKENS.get(alias.casefold(), CONTEXT_UNKNOWN_TOKENS)
+        self.source = "fallback"
+        self.max_tokens = max_tokens
+        self.compacted = 0
+        self.root: str | None = None
+        if not _is_local_url(base_url):
+            return
+        self.root = _server_root(base_url)
+        reported = status.get("n_ctx")
+        if status.get("llama_swap"):
+            self.root += "/upstream/" + urllib.parse.quote(alias, safe="")
+            try:
+                props = _http_json(f"{self.root}/props", timeout=2)
+                reported = props["default_generation_settings"]["n_ctx"]
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                reported = None
+        if type(reported) is int and reported > 0:
+            self.ctx_tokens = reported
+            self.source = "runtime"
+
+    @property
+    def input_tokens(self) -> int:
+        return max(0, self.ctx_tokens - self.max_tokens - max(512, self.ctx_tokens // 20))
+
+    def fits(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None) -> bool:
+        body = {"messages": messages}
+        if tools:
+            body["tools"] = tools
+        # Cheap conservative byte estimate first. Ask the local tokenizer only near the budget.
+        estimated = len(json.dumps(body, ensure_ascii=False).encode("utf-8")) + 64
+        if estimated <= self.input_tokens:
+            return True
+        if self.root:
+            try:
+                rendered = _http_json(f"{self.root}/apply-template", payload=body, timeout=3)["prompt"]
+                if not isinstance(rendered, str):
+                    return False
+                tokens = _http_json(
+                    f"{self.root}/tokenize",
+                    payload={"content": rendered, "add_special": True},
+                    timeout=3,
+                )["tokens"]
+                if isinstance(tokens, list) and tokens:
+                    return len(tokens) <= self.input_tokens
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+        return False
+
+    def prepare(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        recovery: bool = False,
+    ) -> None:
+        if not recovery and self.fits(messages, tools):
+            return
+        for keep in ((2, 1, 0) if recovery else (4, 2, 1, 0)):
+            changed = _compact_tool_messages(messages, keep_recent=keep)
+            self.compacted += changed
+            if changed and self.fits(messages, tools):
+                return
+        raise RuntimeError(
+            f"Prompt does not fit the model's context budget ({self.input_tokens:,} input tokens, "
+            f"{self.max_tokens:,} reserved for output). Split the task or reduce the input."
+        )
 
 
 def ask_qwen(
@@ -1922,6 +2006,7 @@ def ask_qwen(
         {"role": "system", "content": system_prompt or "You are a concise, accurate coding assistant."},
         {"role": "user", "content": full_user},
     ]
+    _ContextBudget(base_url, active_model, st, max_tokens).prepare(messages)
     data = _call_chat(
         messages=messages,
         base_url=base_url,
@@ -2005,6 +2090,7 @@ def run_coding_task(
     ]
 
     schemas = READONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
+    budget = _ContextBudget(base_url, active_model, st, max_tokens)
     summary = ""
     iterations_used = 0
     stopped = False
@@ -2017,8 +2103,7 @@ def run_coding_task(
             break
 
         iterations_used = idx + 1
-        if _messages_char_len(messages) > COMPACTION_CHAR_THRESHOLD:
-            _compact_tool_messages(messages)
+        budget.prepare(messages, schemas)
 
         try:
             data = _call_chat(
@@ -2032,11 +2117,14 @@ def run_coding_task(
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
-                err_body = exc.read().decode("utf-8", errors="replace")
+                with exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 pass
-            if exc.code == 400 and ("exceed_context_size" in err_body.lower() or "context" in err_body.lower()):
-                _compact_tool_messages(messages, keep_recent=2)
+            if exc.code == 400 and re.search(
+                r"exceed_context_size|context_length_exceeded|context (?:size|length|window)", err_body, re.I
+            ):
+                budget.prepare(messages, schemas, recovery=True)
                 data = _call_chat(
                     messages=messages,
                     base_url=base_url,
@@ -2172,6 +2260,12 @@ def run_coding_task(
         "model": active_model,
         "summary": summary,
         "workspace_dir": str(ws),
+        "context_budget": {
+            "slot_tokens": budget.ctx_tokens,
+            "input_tokens": budget.input_tokens,
+            "source": budget.source,
+            "compacted_payloads": budget.compacted,
+        },
         "files_changed": toolbox.files_changed,
         "git_status": git_diff_stat,
         "validation": validation_result,

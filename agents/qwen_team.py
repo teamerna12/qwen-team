@@ -1390,10 +1390,13 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
     plan = ctx.state["plan"]
     val_cmd = plan.get("validation_command") or ""
     test_globs = ctx.policy.get("test_file_globs") or DEFAULT_POLICY["test_file_globs"]
+    planned_files = "\n".join(f"- {path}" for path in (plan.get("allowed_files") or []))
 
     res = qwen_agent.run_coding_task(
         task=(
             f"Verify the implementation for task:\n{ctx.task}\n\n"
+            f"Plan summary: {plan.get('summary') or '(none)'}\n"
+            f"Files identified by the plan (inspect where relevant):\n{planned_files or '(none)'}\n\n"
             "You may only create/edit test files matching the allowed test globs. "
             "Run the validation command and report exact failures if any."
         ),
