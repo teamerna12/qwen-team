@@ -109,14 +109,14 @@ class TestQwenTeamPipeline(unittest.TestCase):
                     "model": "Qwen3.8-Flash-Next",
                     "summary": "Added sub",
                     "files_changed": ["src/app.py"],
-                    "validation": {"passed": True, "exit_code": 0, "output": "OK"},
+                    "validation": {"passed": True, "exit_code": 0, "output": "Ran 1 test in 0.01s\n\nOK"},
                     "hit_max_iterations": False,
                 }
             return {
                 "model": kwargs.get("model") or "Qwen4-35B-A3B",
                 "summary": "Done",
                 "files_changed": [],
-                "validation": {"passed": True, "exit_code": 0, "output": "OK"} if not kwargs.get("read_only") else None,
+                "validation": {"passed": True, "exit_code": 0, "output": "Ran 1 test in 0.01s\n\nOK"} if not kwargs.get("read_only") else None,
                 "hit_max_iterations": False,
             }
 
@@ -264,7 +264,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
                     "model": "Qwen3.8-27B",
                     "summary": "pass",
                     "files_changed": [],
-                    "validation": {"passed": True, "exit_code": 0, "output": "OK"},
+                    "validation": {"passed": True, "exit_code": 0, "output": "1 passed in 0.02s"},
                 }
             return {"model": "Qwen4-35B-A3B", "summary": "read", "files_changed": []}
 
@@ -378,7 +378,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
                 "model": kwargs.get("model") or "Qwen4-35B-A3B",
                 "summary": "ok",
                 "files_changed": [],
-                "validation": {"passed": True, "exit_code": 0, "output": "OK"} if not kwargs.get("read_only") else None,
+                "validation": {"passed": True, "exit_code": 0, "output": "1 passed in 0.01s"} if not kwargs.get("read_only") else None,
                 "hit_max_iterations": False,
             }
 
@@ -416,7 +416,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
                 "model": kwargs.get("model") or "Qwen4-35B-A3B",
                 "summary": "ok",
                 "files_changed": [],
-                "validation": {"passed": True, "exit_code": 0, "output": "OK"} if not kwargs.get("read_only") else None,
+                "validation": {"passed": True, "exit_code": 0, "output": "1 passed in 0.01s"} if not kwargs.get("read_only") else None,
                 "hit_max_iterations": False,
             }
 
@@ -533,7 +533,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             policy=qwen_team.load_policy(),
             no_pr=True,
             stop_latch_path=self.stop_path,
-            state={"status": "running", "stage": "publish", "verification_status": "verified"},
+            state={"status": "running", "stage": "publish", "verification_status": "verified", "verified_test_count": 1},
         )
         with mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path):
             res = qwen_team.stage_publish_pr(ctx)
@@ -646,7 +646,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
                     "model": "Qwen4-35B-A3B",
                     "summary": "ok",
                     "files_changed": [],
-                    "validation": {"passed": True, "exit_code": 0, "output": "OK"},
+                    "validation": {"passed": True, "exit_code": 0, "output": "1 passed in 0.01s"},
                     "hit_max_iterations": False,
                 },
             ),
@@ -690,6 +690,103 @@ class TestQwenTeamPipeline(unittest.TestCase):
         state = json.loads((repo / ".qwen-team" / "runs" / "prefail01" / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["status"], "failed")
         self.assertIn("VRAM too low", state["error"])
+
+    def test_zero_test_exit_zero_blocked_and_repo_config_pinned(self) -> None:
+        # 1. Local path: exit_code=0 with "Ran 0 tests" MUST be Unverified and never publish
+        repo, _ = _init_temp_git_repo(self.tmp / "zero_local", with_origin=False)
+        (repo / ".qwen-team.json").write_text(
+            json.dumps({"validation_command": "python -m unittest discover -s tests -v"}),
+            encoding="utf-8",
+        )
+        # LLM Planner tries to weaken validation_command to "git status" -> repo config MUST pin it
+        plan_weak = {
+            "summary": "Weak plan",
+            "subtasks": ["Edit src/app.py"],
+            "allowed_files": ["src/app.py"],
+            "validation_command": "git status",
+            "estimated_context_tokens": 1000,
+        }
+        seen_val_cmds: list[str | None] = []
+
+        def fake_coding_task(**kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("allowed_file_globs"):
+                seen_val_cmds.append(kwargs.get("validation_command"))
+                return {
+                    "model": "Qwen3.8-27B",
+                    "summary": "ran 0 tests",
+                    "files_changed": [],
+                    "validation": {"passed": False, "exit_code": 0, "output": "Ran 0 tests in 0.000s\n\nOK"},
+                    "hit_max_iterations": False,
+                }
+            return {"model": "Qwen4-35B-A3B", "summary": "ok", "files_changed": [], "hit_max_iterations": False}
+
+        with (
+            mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
+            mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
+            mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+            mock.patch.object(qwen_agent, "ask_qwen", return_value={"content": json.dumps(plan_weak)}),
+            mock.patch.object(qwen_agent, "run_coding_task", side_effect=fake_coding_task),
+            mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock,
+        ):
+            res = qwen_team.run_pipeline(
+                task="Test zero-case guard",
+                workspace_dir=repo,
+                skip_doctor=True,
+                lock_path=self.lock_path,
+                stop_latch_path=self.stop_path,
+                run_id="zeroloc01",
+            )
+        self.assertEqual(seen_val_cmds, ["python -m unittest discover -s tests -v"])
+        self.assertEqual(res["status"], "unverified")
+        pub_mock.assert_not_called()
+
+        # 2. Post-Codex path: exit_code=0 with "no tests ran" MUST be Unverified and never publish
+        repo2, _ = _init_temp_git_repo(self.tmp / "zero_codex", with_origin=False)
+        plan_pytest = {
+            "summary": "P",
+            "subtasks": ["S"],
+            "allowed_files": ["src/app.py"],
+            "validation_command": "pytest",
+            "estimated_context_tokens": 1000,
+        }
+        approve = {"decision": "APPROVE", "summary": "OK", "issues": [], "pr_title": "ok", "pr_body": "ok"}
+        ask_iter = iter([{"content": json.dumps(plan_pytest)}, {"content": json.dumps(approve)}])
+        real_run_tree = qwen_agent._run_process_tree
+
+        def fake_run_tree(cmd: Any, **kwargs: Any) -> dict[str, Any]:
+            if isinstance(cmd, list) and cmd and "codex" in str(cmd[0]).lower():
+                return {"exit_code": 0, "stdout": "codex done", "stderr": "", "timed_out": False}
+            if isinstance(cmd, list) and cmd and "pytest" in str(cmd[0]).lower():
+                return {"exit_code": 0, "stdout": "collected 0 items\nno tests ran in 0.01s", "stderr": "", "timed_out": False}
+            return real_run_tree(cmd, **kwargs)
+
+        with (
+            mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
+            mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
+            mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+            mock.patch.object(qwen_agent, "ask_qwen", side_effect=lambda **kw: next(ask_iter)),
+            mock.patch.object(
+                qwen_agent,
+                "run_coding_task",
+                return_value={"model": "Qwen4-35B-A3B", "summary": "ok", "files_changed": [], "hit_max_iterations": False},
+            ),
+            mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
+            mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
+            mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock2,
+        ):
+            res2 = qwen_team.run_pipeline(
+                task="Post-codex zero tests",
+                workspace_dir=repo2,
+                local_only=False,
+                start_codex=True,
+                no_pr=False,
+                skip_doctor=True,
+                lock_path=self.lock_path,
+                stop_latch_path=self.stop_path,
+                run_id="zerocodex01",
+            )
+        self.assertEqual(res2["status"], "unverified")
+        pub_mock2.assert_not_called()
 
 
 class TestModelRoutingAndLlamaSwap(unittest.TestCase):
@@ -913,18 +1010,99 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
                 if sroot is not None:
                     shutil.rmtree(sroot, ignore_errors=True)
 
-            # Execute real python subprocess in sandbox mode and verify credentials are absent
+            # Execute real python subprocess in sandbox mode and verify credentials are absent + OS job object active on Windows
             probe = qwen_agent._run_process_tree(
                 [sys.executable, "-c", "import os, json; print(json.dumps({'gh': os.getenv('GITHUB_TOKEN'), 'oai': os.getenv('OPENAI_API_KEY'), 'sb': os.getenv('QWEN_SANDBOXED')}))"],
                 cwd=self.tmp,
                 timeout=15,
                 sandbox=True,
+                sandbox_config={"isolate_env": True, "runner": "os"},
             )
             self.assertEqual(probe["exit_code"], 0, msg=probe["stderr"])
             parsed = json.loads(probe["stdout"].strip())
             self.assertIsNone(parsed["gh"])
             self.assertIsNone(parsed["oai"])
             self.assertEqual(parsed["sb"], "1")
+            self.assertTrue(probe["sandbox_applied"]["env_isolated"])
+            if os.name == "nt":
+                self.assertTrue(probe["sandbox_applied"]["os_job_object"])
+                self.assertTrue(probe["sandbox_applied"]["ui_restrictions"])
+
+        # Real unittest run inside Windows sandbox produces verified test_count >= 1
+        repo, _ = _init_temp_git_repo(self.tmp / "real_unittest", with_origin=False)
+        ut = qwen_agent._run_process_tree(
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+            cwd=repo,
+            timeout=20,
+            sandbox=True,
+            sandbox_config={"isolate_env": True, "runner": "os"},
+        )
+        self.assertEqual(ut["exit_code"], 0, msg=ut["stderr"])
+        ev = qwen_agent.parse_test_execution_evidence(
+            (ut["stdout"] + "\n" + ut["stderr"]).strip(),
+            ut["exit_code"],
+            command="python -m unittest discover -s tests -v",
+        )
+        self.assertTrue(ev["verified"], msg=ev)
+        self.assertEqual(ev["tests_executed"], 1)
+
+    def test_docker_sandbox_resolves_executable_inside_container_and_evidence_parser(self) -> None:
+        # Container argv MUST keep bare executable name (never host-resolved path)
+        argv = qwen_agent._parse_direct_argv("pytest -q", resolve_host_exe=False)
+        self.assertEqual(argv, ["pytest", "-q"])
+        with self.assertRaises(ValueError):
+            qwen_agent._parse_direct_argv(r"C:\actions-runner\python\python.exe -m pytest", resolve_host_exe=False)
+
+        captured_argv: list[list[str]] = []
+
+        class FakeDockerProc:
+            def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+                captured_argv.append(cmd)
+                self.pid = 12345
+                self.returncode = 0
+                import io
+
+                self.stdout = io.BytesIO(b"2 passed in 0.05s\n")
+                self.stderr = io.BytesIO(b"")
+                self.stdin = None
+
+            def wait(self, timeout: int | None = None) -> int:
+                return 0
+
+        with mock.patch("subprocess.Popen", side_effect=FakeDockerProc):
+            res = qwen_agent._run_process_tree(
+                ["pytest", "-q"],
+                cwd=self.tmp,
+                timeout=15,
+                sandbox=True,
+                sandbox_config={"runner": "docker", "docker_image": "python:3.11-slim", "isolate_env": True},
+            )
+        self.assertEqual(res["exit_code"], 0)
+        self.assertTrue(res["sandbox_applied"]["docker"])
+        cmd = captured_argv[0]
+        self.assertEqual(cmd[0:3], ["docker", "run", "--rm"])
+        self.assertIn("--network=none", cmd)
+        self.assertIn("--read-only", cmd)
+        self.assertIn("--cap-drop=ALL", cmd)
+        self.assertIn("--security-opt=no-new-privileges", cmd)
+        self.assertEqual(cmd[-3:], ["python:3.11-slim", "pytest", "-q"])
+
+        # Host path passed directly to docker sandbox MUST be rejected
+        with self.assertRaises(ValueError):
+            qwen_agent._run_process_tree(
+                [r"C:\actions-runner\python\python.exe", "-m", "pytest"],
+                cwd=self.tmp,
+                sandbox=True,
+                sandbox_config={"runner": "docker", "docker_image": "python:3.11-slim"},
+            )
+
+        # Evidence parser rejects exit 0 without executed tests and non-test commands
+        self.assertFalse(qwen_agent.parse_test_execution_evidence("Ran 0 tests in 0.000s\n\nOK", 0, "python -m unittest")["verified"])
+        self.assertFalse(qwen_agent.parse_test_execution_evidence("no tests ran", 0, "pytest")["verified"])
+        self.assertFalse(qwen_agent.parse_test_execution_evidence("OK", 0, "pytest")["verified"])
+        self.assertFalse(qwen_agent.parse_test_execution_evidence("nothing to commit", 0, "git status")["verified"])
+        self.assertTrue(qwen_agent.parse_test_execution_evidence("3 passed in 0.10s", 0, "pytest")["verified"])
+        self.assertEqual(qwen_agent.parse_test_execution_evidence("test result: ok. 4 passed; 0 failed;", 0, "cargo test")["tests_executed"], 4)
 
 
 class TestWebUISecurity(unittest.TestCase):

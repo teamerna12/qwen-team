@@ -59,8 +59,10 @@ DEFAULT_POLICY: dict[str, Any] = {
     "version": 2,
     "sandbox": {
         "isolate_env": True,
-        "runner": "env",
+        "runner": "os",
         "docker_image": "",
+        "max_processes": 64,
+        "max_memory_mb": 4096,
     },
     "escalation_policy": {
         "max_code_attempts_per_plan": 2,
@@ -1152,6 +1154,98 @@ def compute_effective_context_tokens(ws: Path, plan: dict[str, Any], policy: dic
     }
 
 
+def resolve_repo_validation_command(
+    repo_dir: Path,
+    policy: dict[str, Any] | None = None,
+) -> tuple[str, str, bool]:
+    """Resolve repo-configured test command. Returns (command, source, pinned)."""
+    ws = repo_dir.resolve()
+    # 1. Explicit repo config (.qwen-team.json or .qwen-team/config.json) — pinned against LLM overrides
+    for rel in (".qwen-team.json", ".qwen-team/config.json"):
+        cfg_path = ws / rel
+        if cfg_path.exists() and cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    cmd = str(data.get("validation_command") or data.get("test_command") or "").strip()
+                    if cmd:
+                        return cmd, rel, True
+            except Exception:
+                pass
+
+    # 2. Policy per-repo mapping — pinned
+    pol_map = (policy or {}).get("repo_validation_commands")
+    if isinstance(pol_map, dict):
+        for k, v in pol_map.items():
+            try:
+                if Path(k).resolve() == ws and str(v).strip():
+                    return str(v).strip(), "policy", True
+            except Exception:
+                continue
+
+    # 3. Standard repo manifest test definitions
+    pkg_json = ws / "package.json"
+    if pkg_json.exists() and pkg_json.is_file():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+            test_script = str(((pkg.get("scripts") or {}).get("test")) or "").strip()
+            if test_script and "no test specified" not in test_script.lower():
+                return "npm test", "package.json", False
+        except Exception:
+            pass
+
+    if (ws / "pytest.ini").exists():
+        return "pytest", "pytest.ini", False
+    pyproject = ws / "pyproject.toml"
+    if pyproject.exists() and pyproject.is_file():
+        try:
+            txt = pyproject.read_text(encoding="utf-8", errors="ignore")
+            if "[tool.pytest" in txt:
+                return "pytest", "pyproject.toml", False
+        except Exception:
+            pass
+    if (ws / "Cargo.toml").exists():
+        return "cargo test", "Cargo.toml", False
+    if (ws / "go.mod").exists():
+        return "go test ./...", "go.mod", False
+    if any(ws.glob("*.sln")) or any(ws.glob("*.csproj")):
+        return "dotnet test", "dotnet", False
+
+    return "", "", False
+
+
+def _apply_repo_validation_policy(
+    plan: dict[str, Any],
+    workspace_dir: Path,
+    policy: dict[str, Any],
+    repo_dir: Path | None = None,
+) -> None:
+    repo_cmd, repo_src, pinned = resolve_repo_validation_command(workspace_dir, policy)
+    if not pinned and repo_dir is not None and repo_dir.resolve() != workspace_dir.resolve():
+        r_cmd, r_src, r_pinned = resolve_repo_validation_command(repo_dir, policy)
+        if r_pinned or (r_cmd and not repo_cmd):
+            repo_cmd, repo_src, pinned = r_cmd, r_src, r_pinned
+    plan_cmd = str(plan.get("validation_command") or "").strip()
+    if pinned and repo_cmd:
+        plan["validation_command"] = repo_cmd
+        plan["validation_source"] = repo_src
+        plan["validation_pinned"] = True
+        return
+    if repo_cmd and (not plan_cmd or not qwen_agent.is_real_test_command(plan_cmd)):
+        plan["validation_command"] = repo_cmd
+        plan["validation_source"] = repo_src
+        plan["validation_pinned"] = False
+        return
+    if plan_cmd and not qwen_agent.is_real_test_command(plan_cmd):
+        plan["validation_command"] = ""
+        plan["validation_source"] = "rejected_non_test_command"
+        plan["validation_pinned"] = False
+        return
+    plan["validation_command"] = plan_cmd
+    plan["validation_source"] = "plan" if plan_cmd else ""
+    plan["validation_pinned"] = False
+
+
 def stage_plan(ctx: RunContext) -> dict[str, Any]:
     ctx.check_stop_or_budget()
     ctx.state["stage"] = "plan"
@@ -1198,6 +1292,7 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
     plan.setdefault("subtasks", [])
     plan.setdefault("allowed_files", [])
     plan.setdefault("validation_command", "")
+    _apply_repo_validation_policy(plan, ctx.workspace_dir, ctx.policy, repo_dir=ctx.repo_dir)
     token_info = compute_effective_context_tokens(ctx.workspace_dir, plan, ctx.policy)
     plan["context_metrics"] = token_info
 
@@ -1316,30 +1411,50 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
     full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
     cheat = detect_test_cheating(full_diff, test_globs)
     val = res.get("validation")
+    evidence: dict[str, Any] = {
+        "verified": False,
+        "tests_executed": 0,
+        "runner_detected": "none",
+        "reason": "No validation_command was configured or executed.",
+    }
     if val_cmd.strip() and val is not None:
-        verified = True
-        val_passed = bool(val.get("passed"))
-        passed = val_passed and cheat["passed"]
-        verification_status = "verified" if passed else "failed"
+        val_exit = int(val.get("exit_code", 0 if val.get("passed") else 1))
+        val_output = str(val.get("output") or "")
+        evidence = qwen_agent.parse_test_execution_evidence(val_output, val_exit, command=val_cmd)
+        if val_exit != 0:
+            verified = False
+            passed = False
+            verification_status = "failed"
+        elif not evidence["verified"]:
+            verified = False
+            passed = False
+            verification_status = "unverified"
+        else:
+            verified = True
+            passed = bool(cheat["passed"])
+            verification_status = "verified" if passed else "failed"
     else:
         verified = False
-        val_passed = False
         passed = False
         verification_status = "unverified"
+
     err_output = ""
-    if not verified:
-        err_output = "Unverified: no validation_command was configured or executed; cannot mark tests as passed."
-    elif val and not val.get("passed"):
+    if verification_status == "unverified":
+        err_output = f"Unverified: {evidence['reason']}"
+    elif val and int(val.get("exit_code", 0 if val.get("passed") else 1)) != 0:
         err_output = val.get("output") or ""
     if not cheat["passed"]:
         err_output = (err_output + "\nANTI-CHEAT VIOLATIONS:\n" + "\n".join(cheat["violations"])).strip()
 
+    tests_executed = int(evidence["tests_executed"]) if verified and passed else 0
     report = {
         "attempt": attempt,
         "model": alias,
         "passed": passed,
         "verified": verified,
         "verification_status": verification_status,
+        "tests_executed": tests_executed,
+        "test_evidence": evidence,
         "validation": val,
         "anti_cheat": cheat,
         "new_test_files": res.get("files_changed", []),
@@ -1348,6 +1463,7 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
         "summary": res.get("summary", ""),
     }
     ctx.state["verification_status"] = verification_status
+    ctx.state["verified_test_count"] = tests_executed
     atomic_write_json(ctx.run_dir / f"test_report_attempt_{attempt}.json", report)
     ctx.audit(
         {
@@ -1356,6 +1472,7 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
             "passed": passed,
             "verified": verified,
             "verification_status": verification_status,
+            "tests_executed": tests_executed,
             "anti_cheat_passed": cheat["passed"],
         }
     )
@@ -1554,7 +1671,14 @@ def stage_codex_escalate(
     val_cmd = (plan.get("validation_command") or "").strip()
     verified = False
     val_passed = False
+    val_failed_nonzero = False
     val_out = ""
+    evidence: dict[str, Any] = {
+        "verified": False,
+        "tests_executed": 0,
+        "runner_detected": "none",
+        "reason": "No validation_command was configured; post-Codex validation was not executed.",
+    }
     if val_cmd:
         ok, vreason = qwen_agent.validate_shell_command(
             val_cmd,
@@ -1562,14 +1686,20 @@ def stage_codex_escalate(
             extra_blocked_patterns=ctx.policy.get("shell_blocklist_regexes"),
         )
         if not ok:
-            verified = True
+            val_failed_nonzero = True
             val_passed = False
             val_out = f"Blocked validation command: {vreason}"
+            evidence = {"verified": False, "tests_executed": 0, "runner_detected": "blocked", "reason": val_out}
+        elif not qwen_agent.is_real_test_command(val_cmd):
+            val_passed = False
+            val_out = f"Unverified: '{val_cmd}' is not a recognized test runner."
+            evidence = {"verified": False, "tests_executed": 0, "runner_detected": "non_test_command", "reason": val_out}
         else:
             val_exec: str | list[str] = qwen_agent._parse_direct_argv(
                 val_cmd,
                 ctx.extra_env,
                 workspace=ctx.workspace_dir,
+                resolve_host_exe=not qwen_agent._is_docker_sandbox(ctx.policy.get("sandbox")),
             )
             vr = qwen_agent._run_process_tree(
                 val_exec,
@@ -1579,21 +1709,38 @@ def stage_codex_escalate(
                 sandbox=True,
                 sandbox_config=ctx.policy.get("sandbox"),
             )
-            verified = True
-            val_passed = vr["exit_code"] == 0
             val_out = (vr["stdout"] + "\n" + vr["stderr"]).strip()
+            evidence = qwen_agent.parse_test_execution_evidence(val_out, vr["exit_code"], command=val_cmd)
+            if vr["exit_code"] != 0:
+                val_failed_nonzero = True
+                val_passed = False
+            elif evidence["verified"]:
+                verified = True
+                val_passed = True
+            else:
+                verified = False
+                val_passed = False
+                val_out = (val_out + f"\nUnverified: {evidence['reason']}").strip()
     else:
         val_out = "Unverified: no validation_command was configured; post-Codex validation was not executed."
 
     post_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
     cheat = detect_test_cheating(post_diff, ctx.policy.get("test_file_globs"))
     overall_passed = verified and val_passed and cheat["passed"]
-    verification_status = "unverified" if not verified else ("verified" if overall_passed else "failed")
+    if val_failed_nonzero or not cheat["passed"]:
+        verification_status = "failed"
+    elif overall_passed:
+        verification_status = "verified"
+    else:
+        verification_status = "unverified"
+    tests_executed = int(evidence["tests_executed"]) if overall_passed else 0
 
     out = {
         "exit_code": res["exit_code"],
         "verified": verified,
         "verification_status": verification_status,
+        "tests_executed": tests_executed,
+        "test_evidence": evidence,
         "validation_passed": overall_passed,
         "validation_output": qwen_agent._truncate(val_out, 4000),
         "anti_cheat": cheat,
@@ -1602,6 +1749,7 @@ def stage_codex_escalate(
     atomic_write_json(ctx.run_dir / "codex_result.json", out)
     ctx.state["codex_succeeded"] = True
     ctx.state["verification_status"] = verification_status
+    ctx.state["verified_test_count"] = tests_executed
     ctx.state["post_codex_validation_passed"] = overall_passed
     ctx.save_state()
     return out
@@ -1697,11 +1845,11 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
     ctx.state["stage"] = "publish"
     ctx.save_state()
 
-    # Never publish without a real passing validation_command execution
-    if ctx.state.get("verification_status") != "verified":
+    # Never publish without a real passing validation_command execution with >= 1 verified test case
+    if ctx.state.get("verification_status") != "verified" or int(ctx.state.get("verified_test_count") or 0) < 1:
         return _unverified_run(
             ctx,
-            "Unverified: refused to publish because no real validation_command test passed.",
+            "Unverified: refused to publish because at least 1 passing test case must be verified first.",
         )
 
     # Protected-branch check
@@ -1994,6 +2142,7 @@ def _execute_state_machine(ctx: RunContext) -> dict[str, Any]:
             new_plan = triage["updated_plan"]
             if not new_plan.get("validation_command"):
                 new_plan["validation_command"] = plan.get("validation_command", "")
+            _apply_repo_validation_policy(new_plan, ctx.workspace_dir, ctx.policy, repo_dir=ctx.repo_dir)
             new_plan["context_metrics"] = compute_effective_context_tokens(ctx.workspace_dir, new_plan, ctx.policy)
             atomic_write_json(ctx.run_dir / "plan.json", new_plan)
             ctx.state["plan"] = new_plan

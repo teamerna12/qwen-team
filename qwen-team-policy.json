@@ -2,8 +2,10 @@
   "version": 2,
   "sandbox": {
     "isolate_env": true,
-    "runner": "env",
-    "docker_image": ""
+    "runner": "os",
+    "docker_image": "",
+    "max_processes": 64,
+    "max_memory_mb": 4096
   },
   "escalation_policy": {
     "max_code_attempts_per_plan": 2,

@@ -770,13 +770,17 @@ def _parse_direct_argv(
     cmd: str,
     extra_env: dict[str, str] | None = None,
     workspace: Path | None = None,
+    resolve_host_exe: bool = True,
 ) -> list[str]:
-    import shutil
-
     tokens = [t.strip('"').strip("'") for t in shlex.split(cmd, posix=False)]
     if not tokens:
         return tokens
     exe = tokens[0]
+    if not resolve_host_exe:
+        # Container / non-host execution: keep bare executable name so it resolves inside the sandbox/container PATH.
+        if Path(exe).is_absolute() or "\\" in exe or "/" in exe or ":" in exe:
+            raise ValueError(f"Container sandbox requires bare executable name, not host path: {exe}")
+        return tokens
     if not Path(exe).is_absolute():
         search_path = (extra_env or {}).get("PATH") or os.environ.get("PATH")
         resolved = shutil.which(exe, path=search_path)
@@ -798,6 +802,151 @@ def _parse_direct_argv(
                         raise
             tokens[0] = str(rp)
     return tokens
+
+
+def _is_docker_sandbox(sandbox_config: dict[str, Any] | None) -> bool:
+    return bool(sandbox_config and str(sandbox_config.get("runner") or "").strip().lower() == "docker")
+
+
+TEST_RUNNER_ALLOW_PREFIXES: tuple[tuple[str, ...], ...] = (
+    ("pytest",),
+    ("python", "-m", "pytest"),
+    ("python3", "-m", "pytest"),
+    ("py", "-m", "pytest"),
+    ("python", "-m", "unittest"),
+    ("python3", "-m", "unittest"),
+    ("py", "-m", "unittest"),
+    ("npm", "test"),
+    ("npm", "run", "test"),
+    ("npx", "vitest"),
+    ("npx", "jest"),
+    ("vitest",),
+    ("jest",),
+    ("node", "--test"),
+    ("go", "test"),
+    ("cargo", "test"),
+    ("dotnet", "test"),
+)
+
+ZERO_TEST_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bRan\s+0\s+tests?\b", re.IGNORECASE),
+    re.compile(r"\bno\s+tests?\s+ran\b", re.IGNORECASE),
+    re.compile(r"\bcollected\s+0\s+items?\b", re.IGNORECASE),
+    re.compile(r"\bno\s+tests?\s+found\b", re.IGNORECASE),
+    re.compile(r"\[no\s+test\s+files\]", re.IGNORECASE),
+    re.compile(r"\[no\s+tests?\s+to\s+run\]", re.IGNORECASE),
+    re.compile(r"\b0\s+passed\b.*\b0\s+failed\b", re.IGNORECASE),
+    re.compile(r"\btest\s+result:\s*ok\.\s*0\s+passed;", re.IGNORECASE),
+    re.compile(r"\bTotal\s+tests:\s*0\b", re.IGNORECASE),
+)
+
+
+def is_real_test_command(cmd: str) -> bool:
+    """Return True only when cmd invokes a recognized test runner (not git status, py_compile, etc.)."""
+    s = (cmd or "").strip()
+    if not s:
+        return False
+    try:
+        tokens = [t.strip('"').strip("'") for t in shlex.split(s, posix=False)]
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    exe = _normalize_exe_token(tokens[0])
+    norm = [exe] + [t.lower() for t in tokens[1:]]
+    for prefix in TEST_RUNNER_ALLOW_PREFIXES:
+        if len(norm) >= len(prefix) and tuple(norm[: len(prefix)]) == prefix:
+            return True
+    return False
+
+
+def parse_test_execution_evidence(
+    output: str,
+    exit_code: int,
+    command: str = "",
+) -> dict[str, Any]:
+    """Deterministically verify that at least 1 real test case executed and passed."""
+    text = output or ""
+    if command and not is_real_test_command(command):
+        return {
+            "verified": False,
+            "tests_executed": 0,
+            "runner_detected": "non_test_command",
+            "reason": f"Command '{command}' is not a recognized test runner.",
+        }
+    if exit_code != 0:
+        return {
+            "verified": False,
+            "tests_executed": 0,
+            "runner_detected": "failed",
+            "reason": f"Validation command exited with non-zero code {exit_code}.",
+        }
+    for pat in ZERO_TEST_PATTERNS:
+        m = pat.search(text)
+        if m:
+            return {
+                "verified": False,
+                "tests_executed": 0,
+                "runner_detected": "zero_tests",
+                "reason": f"0 test cases executed ({m.group(0).strip()}).",
+            }
+
+    # 1. Python unittest: "Ran 12 tests in 0.42s"
+    m = re.search(r"\bRan\s+(\d+)\s+tests?\s+in\b", text)
+    if m:
+        count = int(m.group(1))
+        if count >= 1 and re.search(r"(?m)^OK\b", text):
+            return {"verified": True, "tests_executed": count, "runner_detected": "unittest", "reason": f"unittest ran {count} test(s)"}
+        return {"verified": False, "tests_executed": count, "runner_detected": "unittest", "reason": f"unittest reported {count} test(s) without OK"}
+
+    # 2. pytest: "5 passed" (with no failed/error)
+    m = re.search(r"\b(\d+)\s+passed\b", text)
+    if m and not re.search(r"\b[1-9]\d*\s+(?:failed|errors?)\b", text, re.IGNORECASE):
+        count = int(m.group(1))
+        if count >= 1:
+            return {"verified": True, "tests_executed": count, "runner_detected": "pytest_or_js", "reason": f"{count} test(s) passed"}
+
+    # 3. Rust cargo test: "test result: ok. 4 passed; 0 failed;"
+    cargo_counts = [int(x) for x in re.findall(r"test\s+result:\s*ok\.\s*(\d+)\s+passed;\s*0\s+failed;", text)]
+    if cargo_counts:
+        total = sum(cargo_counts)
+        if total >= 1:
+            return {"verified": True, "tests_executed": total, "runner_detected": "cargo", "reason": f"cargo test passed {total} test(s)"}
+
+    # 4. .NET dotnet test: "Passed!  - Failed:     0, Passed:     3"
+    m = re.search(r"Passed!\s*-\s*Failed:\s*0,\s*Passed:\s*(\d+)", text)
+    if m:
+        count = int(m.group(1))
+        if count >= 1:
+            return {"verified": True, "tests_executed": count, "runner_detected": "dotnet", "reason": f"dotnet test passed {count} test(s)"}
+
+    # 5. Node test runner: "# tests 3" / "# pass 3" / "# fail 0"
+    m_pass = re.search(r"(?m)^#\s+pass\s+(\d+)\b", text)
+    m_fail = re.search(r"(?m)^#\s+fail\s+(\d+)\b", text)
+    if m_pass and (not m_fail or int(m_fail.group(1)) == 0):
+        count = int(m_pass.group(1))
+        if count >= 1:
+            return {"verified": True, "tests_executed": count, "runner_detected": "node_test", "reason": f"node --test passed {count} test(s)"}
+
+    # 6. Go test: "--- PASS:" lines or "ok  pkg/name 0.01s"
+    go_passes = re.findall(r"(?m)^---\s+PASS:\s+", text)
+    if go_passes:
+        return {"verified": True, "tests_executed": len(go_passes), "runner_detected": "go", "reason": f"go test passed {len(go_passes)} test(s)"}
+    go_pkgs = re.findall(r"(?m)^ok\s+\S+\s+(?:\d+\.\d+s|\(cached\))", text)
+    if go_pkgs:
+        return {"verified": True, "tests_executed": len(go_pkgs), "runner_detected": "go", "reason": f"go test passed {len(go_pkgs)} package(s)"}
+
+    # 7. TAP output: "ok 1 - ..."
+    tap_ok = re.findall(r"(?m)^ok\s+\d+\b", text)
+    if tap_ok and not re.search(r"(?m)^not\s+ok\s+\d+\b", text):
+        return {"verified": True, "tests_executed": len(tap_ok), "runner_detected": "tap", "reason": f"TAP reported {len(tap_ok)} passing test(s)"}
+
+    return {
+        "verified": False,
+        "tests_executed": 0,
+        "runner_detected": "unknown",
+        "reason": "Exit code was 0, but no executed test-case count could be verified in test output.",
+    }
 
 
 SANDBOX_ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
@@ -905,6 +1054,115 @@ def build_sandboxed_env(
     return env, created_root
 
 
+class _Win32SandboxJob:
+    """Windows kernel Job Object enforcing process limits, memory limits, UI isolation, and kill-on-close."""
+
+    def __init__(self, max_processes: int = 64, max_memory_mb: int = 4096) -> None:
+        self.handle: int = 0
+        self.ui_restricted: bool = False
+        self.active: bool = False
+        if os.name != "nt":
+            return
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        class JOBOBJECT_BASIC_UI_RESTRICTIONS(ctypes.Structure):
+            _fields_ = [("UIRestrictionsClass", ctypes.c_uint32)]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.TerminateJobObject.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        self._kernel32 = kernel32
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return
+        self.handle = int(job)
+
+        # JobObjectExtendedLimitInformation = 9
+        # KILL_ON_JOB_CLOSE (0x2000) | DIE_ON_UNHANDLED_EXCEPTION (0x0400) | ACTIVE_PROCESS (0x0008) | JOB_MEMORY (0x0200)
+        ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        ext.BasicLimitInformation.LimitFlags = 0x2000 | 0x0400 | 0x0008 | 0x0200
+        ext.BasicLimitInformation.ActiveProcessLimit = max(4, int(max_processes))
+        ext.JobMemoryLimit = max(256, int(max_memory_mb)) * 1024 * 1024
+        ok_ext = kernel32.SetInformationJobObject(
+            ctypes.c_void_p(self.handle),
+            9,
+            ctypes.byref(ext),
+            ctypes.sizeof(ext),
+        )
+        if ok_ext:
+            self.active = True
+
+        # JobObjectBasicUIRestrictions = 4 (block clipboard, desktop, display, exitwindows, handles)
+        ui = JOBOBJECT_BASIC_UI_RESTRICTIONS()
+        ui.UIRestrictionsClass = 0x000000FF
+        ok_ui = kernel32.SetInformationJobObject(
+            ctypes.c_void_p(self.handle),
+            4,
+            ctypes.byref(ui),
+            ctypes.sizeof(ui),
+        )
+        self.ui_restricted = bool(ok_ui)
+
+    def assign(self, proc_handle: int) -> bool:
+        if not self.handle or not self.active:
+            return False
+        return bool(self._kernel32.AssignProcessToJobObject(ctypes.c_void_p(self.handle), ctypes.c_void_p(proc_handle)))
+
+    def terminate_and_close(self) -> None:
+        if not self.handle:
+            return
+        try:
+            self._kernel32.TerminateJobObject(ctypes.c_void_p(self.handle), 1)
+        except Exception:
+            pass
+        try:
+            self._kernel32.CloseHandle(ctypes.c_void_p(self.handle))
+        except Exception:
+            pass
+        self.handle = 0
+
+
 def _run_process_tree(
     cmd: str | list[str],
     cwd: str | Path,
@@ -916,8 +1174,12 @@ def _run_process_tree(
 ) -> dict[str, Any]:
     """Execute a subprocess with Windows process-tree kill on timeout so orphaned children cannot hang pipes.
 
-    When sandbox=True, strips host credentials/tokens from the environment, isolates HOME/USERPROFILE/TEMP,
-    and optionally wraps execution in an isolated Docker container when configured in sandbox_config.
+    When sandbox=True:
+      - Strips host credentials/tokens from the environment and isolates HOME/USERPROFILE/TEMP.
+      - If sandbox_config.runner == 'docker': runs inside an ephemeral container (--network=none, --read-only,
+        --cap-drop=ALL, --security-opt=no-new-privileges, --pids-limit, --memory) with bare container argv.
+      - Otherwise (runner == 'os' / 'win32_job'): enforces a Windows kernel Job Object (UI restrictions,
+        active process & memory limits, kill-on-close) on Windows or POSIX session/rlimits on Unix.
     """
     if isinstance(cmd, str):
         stripped = cmd.lstrip()
@@ -929,27 +1191,64 @@ def _run_process_tree(
 
     sandbox_tmp_root: Path | None = None
     cfg = sandbox_config or {}
+    runner = str(cfg.get("runner") or "os").strip().lower()
+    use_docker = bool(sandbox and runner == "docker")
+    sandbox_meta: dict[str, Any] = {
+        "enabled": bool(sandbox),
+        "runner": runner if sandbox else "none",
+        "env_isolated": False,
+        "os_job_object": False,
+        "ui_restrictions": False,
+        "docker": False,
+    }
+
     if sandbox and cfg.get("isolate_env", True):
         run_env, sandbox_tmp_root = build_sandboxed_env(extra_env=env)
+        sandbox_meta["env_isolated"] = True
     else:
         run_env = os.environ.copy()
         if env:
             run_env.update(env)
 
-    if sandbox and str(cfg.get("runner") or "").strip().lower() == "docker":
+    if use_docker:
         image = str(cfg.get("docker_image") or "").strip()
         if not image:
             if sandbox_tmp_root is not None:
                 shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
             raise ValueError("sandbox.runner='docker' requires a non-empty sandbox.docker_image in policy.")
+        if argv and (Path(argv[0]).is_absolute() or "\\" in argv[0] or "/" in argv[0]):
+            if sandbox_tmp_root is not None:
+                shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
+            raise ValueError(f"Docker sandbox requires container-resolved executable name, got host path: {argv[0]}")
         ws_mount = str(Path(cwd).resolve())
+        max_procs = int(cfg.get("max_processes", 128))
+        max_mem_mb = int(cfg.get("max_memory_mb", 2048))
         argv = [
             "docker",
             "run",
             "--rm",
             "--network=none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=256m",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
+            "--pids-limit",
+            str(max_procs),
+            "--memory",
+            f"{max_mem_mb}m",
+            "-e",
+            "PYTHONUTF8=1",
+            "-e",
+            "PYTHONNOUSERSITE=1",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "CI=1",
+            "-e",
+            "GIT_TERMINAL_PROMPT=0",
+            "-e",
+            "QWEN_SANDBOXED=1",
             "-v",
             f"{ws_mount}:/workspace",
             "-w",
@@ -957,19 +1256,36 @@ def _run_process_tree(
             image,
             *argv,
         ]
+        sandbox_meta["docker"] = True
 
     creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
-    try:
-        proc = subprocess.Popen(
-            argv,
-            cwd=str(cwd),
-            env=run_env,
-            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=creationflags,
+    win_job: _Win32SandboxJob | None = None
+    if sandbox and not use_docker and os.name == "nt":
+        win_job = _Win32SandboxJob(
+            max_processes=int(cfg.get("max_processes", 64)),
+            max_memory_mb=int(cfg.get("max_memory_mb", 4096)),
         )
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": run_env,
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "creationflags": creationflags,
+    }
+    if sandbox and not use_docker and os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(argv, **popen_kwargs)
+        if win_job is not None and win_job.active:
+            assigned = win_job.assign(int(getattr(proc, "_handle", 0)))
+            sandbox_meta["os_job_object"] = assigned
+            sandbox_meta["ui_restrictions"] = bool(assigned and win_job.ui_restricted)
     except Exception:
+        if win_job is not None:
+            win_job.terminate_and_close()
         if sandbox_tmp_root is not None:
             shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
         raise
@@ -1042,6 +1358,8 @@ def _run_process_tree(
 
     t_out.join(timeout=5)
     t_err.join(timeout=5)
+    if win_job is not None:
+        win_job.terminate_and_close()
     if sandbox_tmp_root is not None:
         shutil.rmtree(sandbox_tmp_root, ignore_errors=True)
 
@@ -1056,6 +1374,7 @@ def _run_process_tree(
         "stdout": stdout,
         "stderr": stderr,
         "timed_out": timed_out,
+        "sandbox_applied": sandbox_meta,
     }
 
 
@@ -1344,7 +1663,12 @@ class WorkspaceToolbox:
                     self._audit({"tool": "RunCommand", "command": cmd, "policy_decision": f"deny: {reason}"})
                     return f"ERROR: Command blocked by safety policy: {reason}"
                 exec_target: str | list[str] = (
-                    _parse_direct_argv(cmd, self.extra_env, workspace=self.workspace)
+                    _parse_direct_argv(
+                        cmd,
+                        self.extra_env,
+                        workspace=self.workspace,
+                        resolve_host_exe=not _is_docker_sandbox(self.sandbox_config),
+                    )
                     if self.shell_allowlist is not None
                     else cmd
                 )
@@ -1668,7 +1992,12 @@ def run_coding_task(
             }
         else:
             val_exec: str | list[str] = (
-                _parse_direct_argv(validation_command, extra_env, workspace=ws)
+                _parse_direct_argv(
+                    validation_command,
+                    extra_env,
+                    workspace=ws,
+                    resolve_host_exe=not _is_docker_sandbox(sandbox_config),
+                )
                 if shell_allowlist is not None
                 else validation_command
             )
@@ -1680,6 +2009,8 @@ def run_coding_task(
                 sandbox=True,
                 sandbox_config=sandbox_config,
             )
+            combined_val_out = (vr["stdout"] + "\n" + vr["stderr"]).strip()
+            evidence = parse_test_execution_evidence(combined_val_out, vr["exit_code"], command=validation_command)
             if audit_hook:
                 try:
                     audit_hook(
@@ -1688,6 +2019,9 @@ def run_coding_task(
                             "command": validation_command,
                             "exit_code": vr["exit_code"],
                             "timed_out": vr["timed_out"],
+                            "tests_executed": evidence["tests_executed"],
+                            "verified": evidence["verified"],
+                            "sandbox_applied": vr.get("sandbox_applied"),
                             "policy_decision": "allow",
                         }
                     )
@@ -1696,9 +2030,14 @@ def run_coding_task(
             validation_result = {
                 "command": validation_command,
                 "exit_code": vr["exit_code"],
-                "passed": vr["exit_code"] == 0,
+                "passed": bool(vr["exit_code"] == 0 and evidence["verified"]),
+                "verified": bool(evidence["verified"]),
+                "tests_executed": int(evidence["tests_executed"]),
+                "runner_detected": evidence["runner_detected"],
+                "evidence_reason": evidence["reason"],
+                "sandbox_applied": vr.get("sandbox_applied"),
                 "timed_out": vr["timed_out"],
-                "output": _truncate((vr["stdout"] + "\n" + vr["stderr"]).strip(), limit=4000),
+                "output": _truncate(combined_val_out, limit=4000),
             }
 
     git_diff_stat = ""
