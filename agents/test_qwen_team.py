@@ -340,6 +340,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             mock.patch.object(qwen_agent, "ask_qwen", side_effect=lambda **kw: next(ask_responses)),
             mock.patch.object(qwen_agent, "run_coding_task", side_effect=fake_coding_task),
             mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
+            mock.patch.object(qwen_team, "codex_chatgpt_auth", return_value=True),
             mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
         ):
             res = qwen_team.run_pipeline(
@@ -359,9 +360,10 @@ class TestQwenTeamPipeline(unittest.TestCase):
         self.assertEqual(len(codex_cmds), 1)
         self.assertEqual(coder_calls["n"], 1)  # Never looped back to local Coder after Codex!
         cmd = codex_cmds[0]
-        self.assertIn("--approve-for-me", cmd)
+        self.assertEqual(cmd[cmd.index("--ask-for-approval") + 1], "never")
         self.assertIn("--ephemeral", cmd)
-        self.assertIn("--add-dir", cmd)
+        self.assertNotIn("--add-dir", cmd)
+        self.assertIn('forced_login_method="chatgpt"', cmd)
         self.assertNotIn("--full-auto", cmd)
         self.assertIn("-m", cmd)
         self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.2-sol")
@@ -617,6 +619,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
                 return_value={"model": "Qwen4-35B-A3B", "summary": "ok", "files_changed": [], "hit_max_iterations": False},
             ),
             mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
+            mock.patch.object(qwen_team, "codex_chatgpt_auth", return_value=True),
             mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
             mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock2,
         ):
@@ -786,6 +789,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
                 return_value={"model": "Qwen4-35B-A3B", "summary": "ok", "files_changed": [], "hit_max_iterations": False},
             ),
             mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
+            mock.patch.object(qwen_team, "codex_chatgpt_auth", return_value=True),
             mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
             mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock2,
         ):

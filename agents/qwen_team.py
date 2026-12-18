@@ -284,6 +284,19 @@ def resolve_codex_cmd() -> str | None:
     return None
 
 
+def codex_chatgpt_auth(codex_bin: str) -> bool:
+    """Do not silently fall back to billing a developer API key."""
+    try:
+        result = qwen_agent._run_process_tree(
+            [codex_bin, "login", "status"], cwd=ROOT_DIR, timeout=10,
+            env={"OPENAI_API_KEY": "", "CODEX_API_KEY": ""},
+        )
+    except (OSError, ValueError):
+        return False
+    output = result["stdout"] + result["stderr"]
+    return result["exit_code"] == 0 and "logged in using chatgpt" in output.lower()
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
@@ -611,15 +624,15 @@ def run_doctor(
             warnings.append(f"{role} backup: {backup_issue}")
     checks["model_readiness"] = readiness
 
-    # 4. Codex CLI & Proxy 8789
+    # 4. Codex uses the machine's configured proxy, not a hard-coded endpoint.
     codex_path = resolve_codex_cmd()
-    proxy_ok = _tcp_port_open("127.0.0.1", 8789, timeout=1.0)
-    checks["codex"] = {"codex_cmd": codex_path, "proxy_8789_open": proxy_ok}
+    checks["codex"] = {"codex_cmd": codex_path,
+                       "https_proxy_configured": bool(os.environ.get("HTTPS_PROXY"))}
     if not local_only:
         if not codex_path:
             warnings.append("codex.cmd not found; cloud Codex escalation will be unavailable.")
-        if not proxy_ok:
-            warnings.append("Local smart proxy 127.0.0.1:8789 is unreachable; cloud Codex escalation may fail.")
+        elif not codex_chatgpt_auth(codex_path):
+            errors.append("Cloud Codex requires a ChatGPT login. API-key fallback is disabled.")
 
     # 5. Git & gh auth
     git_ok = False
@@ -1847,6 +1860,11 @@ def stage_codex_escalate(
         ctx.state["pause_reason"] = "codex.cmd not found"
         ctx.save_state()
         raise StagePauseError("codex.cmd not found")
+    if not codex_chatgpt_auth(codex_bin):
+        ctx.state["status"] = "paused"
+        ctx.state["pause_reason"] = "Cloud Codex requires a ChatGPT login. API-key fallback is disabled."
+        ctx.save_state()
+        raise StagePauseError(ctx.state["pause_reason"])
 
     eff_codex_model = validate_codex_model(ctx.codex_model or ctx.policy["escalation_policy"].get("codex_model"))
     eff_codex_effort = validate_codex_effort(
@@ -1865,29 +1883,29 @@ def stage_codex_escalate(
     last_msg_path = ctx.run_dir / "codex_last.md"
     cmd = [
         codex_bin,
+        "--ask-for-approval",
+        "never",
         "exec",
         "--cd",
         str(ctx.workspace_dir),
         "--sandbox",
         "workspace-write",
-        "--approve-for-me",
         "--ephemeral",
     ]
     if eff_codex_model:
         cmd += ["-m", eff_codex_model]
     if eff_codex_effort:
         cmd += ["-c", f'model_reasoning_effort="{eff_codex_effort}"']
-    if ctx.use_worktree and ctx.worktree_gitdir:
-        cmd += ["--add-dir", str(ctx.worktree_gitdir)]
+    cmd += ["-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"',
+            "-c", "mcp_servers.node_repl.enabled=false", "-c", "sandbox_workspace_write.network_access=false"]
     cmd += ["--output-last-message", str(last_msg_path), "-"]
 
     codex_env = {
         **ctx.extra_env,
         "PYTHONUTF8": "1",
         "GIT_OPTIONAL_LOCKS": "0",
-        "HTTP_PROXY": "http://127.0.0.1:8789",
-        "HTTPS_PROXY": "http://127.0.0.1:8789",
-        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "OPENAI_API_KEY": "",
+        "CODEX_API_KEY": "",
     }
     handoff_prompt = handoff_path.read_text(encoding="utf-8")
     codex_timeout = int(ctx.policy["escalation_policy"].get("codex_timeout_seconds", 900))
