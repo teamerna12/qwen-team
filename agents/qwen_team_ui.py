@@ -1411,7 +1411,7 @@ async function pollStatus() {
     }
     const sandboxChip = document.getElementById('sandboxChip');
     sandboxChip.textContent = 'Sandbox: ' + (sbxRunner === 'docker' ? 'Docker' : sbxLabel);
-    sandboxChip.title = sbxLabel;
+    sandboxChip.title = sbxRunner === 'docker' ? sbxLabel : 'Trusted repositories only. Windows Job does not isolate filesystem or network.';
     showStopState(s.stop_latch);
 
     const dot = document.getElementById('runtimeDot');
@@ -1514,8 +1514,24 @@ async function runDoctor() {
   out.style.display = 'block';
   out.textContent = 'Running doctor...';
   try {
-    const res = await api('POST', '/api/doctor', { cwd, enable_codex, enable_pr, local_only: !enable_codex, no_pr: !enable_pr });
-    out.textContent = JSON.stringify(res, null, 2);
+    const qwen_models = {}, qwen_fallbacks = {};
+    for (const [role, id] of Object.entries(localRoles)) {
+      const primary = document.getElementById(id).value;
+      const backup = document.getElementById(id + 'Backup')?.value;
+      if (primary) qwen_models[role] = primary;
+      if (backup) qwen_fallbacks[role] = backup;
+    }
+    const res = await api('POST', '/api/doctor', {
+      cwd, qwen_models, qwen_fallbacks, enable_codex, enable_pr,
+      local_only: !enable_codex, no_pr: !enable_pr,
+    });
+    out.textContent = [
+      res.ok ? 'Ready for this configuration.' : 'Blocked before running:',
+      ...(res.errors || []).map(error => '• ' + error),
+      ...(res.warnings || []).map(warning => 'Note: ' + warning),
+      '',
+      JSON.stringify(res.checks || {}, null, 2),
+    ].join(String.fromCharCode(10));
   } catch (e) { out.textContent = 'Error: ' + e.message; }
 }
 const contextInputs = {'qwen4':'contextQwen4', 'qwen3.8-flash-next':'contextFlash', 'qwen3.8-27b':'context27b'};
@@ -2943,8 +2959,15 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             local_only, no_pr = self._resolve_opt_in_flags(body)
             with self.server.policy_lock:
                 effective_policy = qwen_team.load_policy(self.server.policy_path)
+            try:
+                models, fallbacks = qwen_team.validate_qwen_routing(body.get("qwen_models"), body.get("qwen_fallbacks"))
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
             res = qwen_team.run_doctor(
                 cwd,
+                qwen_models=models,
+                qwen_fallbacks=fallbacks,
                 check_remote=not no_pr,
                 read_only_lock=True,
                 base_url=self.server.base_url,

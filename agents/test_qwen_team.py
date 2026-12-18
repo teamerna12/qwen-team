@@ -869,6 +869,7 @@ class TestModelRoutingAndLlamaSwap(unittest.TestCase):
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
         with (
             mock.patch.object(qwen_agent, "_query_gpu_vram", return_value={"gpu": "RTX 5000 Ada", "used_mib": 29260, "free_mib": 3500, "total_mib": 32760}),
+            mock.patch.object(qwen_team.qwen_readiness, "available_ram_mib", return_value=100_000),
             mock.patch.object(qwen_team, "_query_gpu_compute_apps", return_value=[{"pid": 1234, "process_name": r"C:\Qwen\bin\llama-server.exe", "used_mib": 28500}]),
             mock.patch.object(qwen_agent, "get_llama_swap_running_models", return_value=["Qwen4-35B-A3B"]),
             mock.patch.object(qwen_team, "_detect_plim_contender", return_value={"active": False, "ollama_port_11434": False, "supervisor_detected": False}),

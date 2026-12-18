@@ -36,6 +36,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen_agent  # noqa: E402
 import qwen_public_repo  # noqa: E402
+import qwen_readiness  # noqa: E402
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 POLICY_PATH = ROOT_DIR / "qwen-team-policy.json"
@@ -516,6 +517,8 @@ def run_doctor(
     checks["sandbox"] = sandbox
     if not sandbox["ok"]:
         errors.append(sandbox["error"])
+    elif sandbox.get("runner") == "os":
+        warnings.append("Windows Job is not a filesystem or network sandbox. Use it only for trusted repositories; choose Docker for unfamiliar code.")
 
     # 1. Runtime & GPU Warm-VRAM + PLIM Contender
     vram = qwen_agent._query_gpu_vram()
@@ -534,8 +537,8 @@ def run_doctor(
     used_mib = int(vram.get("used_mib") or 0)
     qwen_managed_vram = _compute_qwen_managed_vram(
         apps,
-        swap_running,
-        server_running,
+        bool(swap_models),
+        server_running and not swap_running,
         used_mib=used_mib,
         plim_active=bool(plim.get("active")),
     )
@@ -549,16 +552,23 @@ def run_doctor(
         "effective_free_mib": effective_free_mib,
         "plim": plim,
     }
+    profile_mins = []
+    for role, default in QWEN_ROLE_DEFAULTS.items():
+        primary = (qwen_models or {}).get(role, default)
+        backup = (qwen_fallbacks or {}).get(role)
+        choices = [qwen_agent.MODEL_PROFILES[p]["min_vram_mib"] for p in (primary, backup) if p]
+        profile_mins.append(min(choices))
+    min_vram = max(profile_mins)
     if vram and not vram.get("error"):
-        if effective_free_mib < 24500:
+        if effective_free_mib < min_vram:
             if plim.get("active"):
                 errors.append(
-                    f"Insufficient effective free VRAM ({effective_free_mib} MiB < 24500 MiB) while PLIM Ollama is active. "
+                    f"Insufficient effective free VRAM ({effective_free_mib} MiB < {min_vram} MiB) while another GPU workload is active. "
                     'Stop the PLIM Ollama supervisor cleanly (or run "C:\\Qwen\\switch_qwen.cmd vscode" followed by '
                     '"C:\\Qwen\\stop-qwen.cmd --quiet") before starting llama-swap.'
                 )
             else:
-                errors.append(f"Insufficient effective free VRAM ({effective_free_mib} MiB < 24500 MiB).")
+                errors.append(f"Insufficient effective free VRAM ({effective_free_mib} MiB < {min_vram} MiB).")
     else:
         warnings.append("Unable to query GPU VRAM via nvidia-smi.")
 
@@ -579,17 +589,27 @@ def run_doctor(
     # 3. Model profiles
     installed = {k: qwen_agent.is_profile_installed(k) for k in qwen_agent.MODEL_PROFILES}
     checks["models"] = installed
-    qwen4_needed = any(
-        (qwen_models or {}).get(role, default) == "qwen4"
-        and not installed.get((qwen_fallbacks or {}).get(role, ""))
-        for role, default in QWEN_ROLE_DEFAULTS.items()
-    )
-    if not installed.get("qwen4") and qwen4_needed:
-        errors.append("Required model profile 'qwen4' is missing or incomplete.")
-    if not installed.get("qwen3.8-flash-next"):
-        warnings.append("Model profile 'qwen3.8-flash-next' is missing or incomplete; Coder may require fallback.")
-    if not installed.get("qwen3.8-27b"):
-        warnings.append("Model profile 'qwen3.8-27b' is missing; Tester will auto-fallback to Qwen4-35B-A3B.")
+    ram_mib = qwen_readiness.available_ram_mib() if qwen_agent._is_local_url(base_url) else None
+    checks["gpu"]["available_ram_mib"] = ram_mib
+    measured_vram = effective_free_mib if vram and not vram.get("error") else None
+    readiness = {}
+    for role, default in QWEN_ROLE_DEFAULTS.items():
+        profile = (qwen_models or {}).get(role, default)
+        backup = (qwen_fallbacks or {}).get(role)
+        def problem(p):
+            if not installed.get(p):
+                return f"{qwen_agent.MODEL_PROFILES[p]['alias']} files are missing or incomplete."
+            return qwen_readiness.model_memory_problem(p, ram_mib, measured_vram, swap_models or [])
+        issue = problem(profile)
+        backup_issue = problem(backup) if backup else None
+        readiness[role] = {"primary": profile, "problem": issue, "backup": backup, "backup_problem": backup_issue}
+        if issue and (not backup or backup_issue):
+            errors.append(f"{role}: {issue}" + (f" Backup: {backup_issue}" if backup_issue else ""))
+        elif issue:
+            warnings.append(f"{role}: {issue} Approved backup {qwen_agent.MODEL_PROFILES[backup]['alias']} can be used.")
+        elif backup_issue:
+            warnings.append(f"{role} backup: {backup_issue}")
+    checks["model_readiness"] = readiness
 
     # 4. Codex CLI & Proxy 8789
     codex_path = resolve_codex_cmd()
@@ -613,6 +633,15 @@ def run_doctor(
         else:
             errors.append(f"Workspace is not a git repository: {ws}")
 
+    if git_ok and sandbox["ok"]:
+        command, source, _ = resolve_repo_validation_command(ws, effective_policy)
+        checks["validation"] = {"command": command or None, "source": source or None}
+        if command:
+            error = qwen_readiness.check_test_runtime(command, ws, effective_policy.get("sandbox"), build_extra_env(ws))
+            if error:
+                errors.append(error)
+        else:
+            warnings.append("No test command detected in the repository. The planner must identify one before coding.")
     gh_path = resolve_gh_exe()
     gh_auth_ok: bool | None = None
     if check_remote and not no_pr:
@@ -1174,6 +1203,18 @@ def reset_worktree_to_base(ctx: RunContext, tag: str) -> Path:
 def _prewarm_profile(ctx: RunContext, profile: str) -> str:
     alias = qwen_agent.MODEL_PROFILES[profile]["alias"]
     timeout = int(ctx.policy["escalation_policy"].get("prewarm_timeout_seconds", 300))
+    if qwen_agent._is_local_url(ctx.base_url):
+        vram = qwen_agent._query_gpu_vram()
+        running = qwen_agent.get_llama_swap_running_models(ctx.base_url, timeout=2) or []
+        free = vram.get("free_mib") if not vram.get("error") else None
+        if free is not None and running and alias not in running:
+            free += _compute_qwen_managed_vram(
+                _query_gpu_compute_apps(), True, True, used_mib=int(vram.get("used_mib") or 0),
+                plim_active=_detect_plim_contender()["active"],
+            )
+        problem = qwen_readiness.model_memory_problem(profile, qwen_readiness.available_ram_mib(), free, running)
+        if problem:
+            raise RuntimeError(problem)
     st = qwen_agent.ensure_server_running(ctx.base_url, profile=profile)
     if st.get("llama_swap"):
         qwen_agent.prewarm_model(ctx.base_url, alias, timeout=timeout)
@@ -1463,6 +1504,17 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
     plan.setdefault("allowed_files", [])
     plan.setdefault("validation_command", "")
     _apply_repo_validation_policy(plan, ctx.workspace_dir, ctx.policy, repo_dir=ctx.repo_dir)
+    command = plan["validation_command"]
+    if command:
+        error = qwen_readiness.check_test_runtime(
+            command, ctx.workspace_dir, ctx.policy.get("sandbox"), ctx.extra_env,
+        )
+        if error:
+            ctx.state["status"] = "paused"
+            ctx.state["stop_reason"] = error
+            ctx.state["error"] = error
+            ctx.save_state()
+            raise StagePauseError(error)
     token_info = compute_effective_context_tokens(ctx.workspace_dir, plan, ctx.policy)
     plan["context_metrics"] = token_info
 
