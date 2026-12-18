@@ -201,13 +201,17 @@ DASHBOARD_HTML = """<!doctype html>
   .composer textarea:focus-visible { outline:none; }
   .composer:focus-within { border-color:#9e9e9e; }
   .composer-bar { display:flex; justify-content:space-between; gap:10px; align-items:center; padding-top:6px; }
-  .composer-bar .row { margin:0; }
+  .model-lineup { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,116px),1fr)); gap:6px; padding-top:8px; }
+  button.model-chip { display:grid; align-content:start; gap:3px; min-width:0; padding:8px; text-align:left; background:#f6f6f6; border:1px solid var(--border); border-radius:9px; }
+  button.model-chip:hover { background:#ededed; }
+  .model-role { color:var(--muted); font-size:11px; font-weight:650; }
+  .model-value { font-size:12px; font-weight:620; overflow-wrap:anywhere; }
+  .model-chip[data-off] .model-value { color:var(--muted); }
   .chip { max-width:100%; display:flex; align-items:center; gap:5px; min-width:0; color:#454545; font-size:12px; font-weight:530; }
-  .chip span { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; }
   .run { display:flex; align-items:center; gap:7px; white-space:nowrap; }
   .run .icon { width:14px; height:14px; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px; }
-  .launch-target { display:flex; flex-wrap:wrap; gap:6px; margin:9px 0 0; }
+  .launch-target { display:flex; flex-wrap:wrap; gap:4px; min-width:0; }
   .launch-target .chip { min-width:0; max-width:100%; text-align:left; overflow-wrap:anywhere; white-space:normal; }
   .mode { margin:10px 2px 0; text-align:center; }
   .message { margin:8px 2px 0; font-size:13px; min-height:18px; }
@@ -292,13 +296,19 @@ DASHBOARD_HTML = """<!doctype html>
       <form id="composer" class="composer">
         <label class="sr-only" for="taskInput">Task prompt</label>
         <textarea id="taskInput" rows="3" placeholder="Describe your task..." required></textarea>
-        <div class="composer-bar">
-          <button class="quiet chip" id="coderChip" type="button" onclick="openSettings('qwenCoder')" aria-label="Change Coder model in Settings"><span>Coder: Default</span> <span aria-hidden="true">&#8964;</span></button>
-          <button class="run" id="startRun" type="submit" aria-describedby="startAvailability" disabled>Start run <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 12 13 0m-5-5 5 5-5 5"/></svg></button>
+        <div class="model-lineup" aria-label="Models for this run">
+          <button type="button" class="quiet model-chip" id="plannerChip" onclick="openSettings('qwenPlanner')"><span class="model-role">Planner</span><span class="model-value">Default</span></button>
+          <button type="button" class="quiet model-chip" id="coderChip" onclick="openSettings('qwenCoder')"><span class="model-role">Coder</span><span class="model-value">Default</span></button>
+          <button type="button" class="quiet model-chip" id="testerChip" onclick="openSettings('qwenTester')"><span class="model-role">QA / Tester</span><span class="model-value">Default</span></button>
+          <button type="button" class="quiet model-chip" id="reviewerChip" onclick="openSettings('qwenReviewer')"><span class="model-role">Reviewer</span><span class="model-value">Default</span></button>
+          <button type="button" class="quiet model-chip" id="codexChip" onclick="openSettings('enableCodexChk')" data-off><span class="model-role">ChatGPT / Codex</span><span class="model-value">Off</span></button>
         </div>
-        <div class="launch-target" aria-label="Run target">
-          <button type="button" class="quiet chip" id="repoChip" onclick="openSettings('cwdInput')">Repository: C:\Qwen</button>
-          <button type="button" class="quiet chip" id="sandboxChip" onclick="openSettings('btnSandboxOs')">Sandbox: checking...</button>
+        <div class="composer-bar">
+          <div class="launch-target" aria-label="Run target">
+            <button type="button" class="quiet chip" id="repoChip" onclick="openSettings('cwdInput')">Repository: C:\Qwen</button>
+            <button type="button" class="quiet chip" id="sandboxChip" onclick="openSettings('btnSandboxOs')">Sandbox: checking...</button>
+          </div>
+          <button class="run" id="startRun" type="submit" aria-describedby="startAvailability" disabled>Start run <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 12 13 0m-5-5 5 5-5 5"/></svg></button>
         </div>
       </form>
       <p id="startAvailability" class="message" role="status">Checking dashboard status...</p>
@@ -407,14 +417,14 @@ DASHBOARD_HTML = """<!doctype html>
       <div class="hint">Both are off by default and apply only when enabled for a run.</div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
       <div>
-        <label>Codex Model</label>
+        <label for="codexModelInput">Codex Model</label>
         <select id="codexModelInput">
           <option value="">Default (config.toml)</option>
           __CODEX_MODEL_OPTIONS__
         </select>
       </div>
       <div>
-        <label>Codex Reasoning Effort</label>
+        <label for="codexEffortSelect">Codex Reasoning Effort</label>
         <select id="codexEffortSelect">
           <option value="">Default (config.toml)</option>
           <option value="low">low</option>
@@ -510,10 +520,19 @@ function updateComposerHints() {
   const repoChip = document.getElementById('repoChip');
   repoChip.textContent = 'Repository: ' + (repo || 'not set');
   repoChip.title = repo;
-  const coder = document.getElementById('qwenCoder');
-  const selected = coder.selectedOptions[0];
-  document.querySelector('#coderChip span').textContent = 'Coder: ' +
-    (selected ? selected.textContent.replace(/^Default: /, '') : 'Default');
+  for (const [role, id] of Object.entries(localRoles)) {
+    const option = document.getElementById(id).selectedOptions[0];
+    document.querySelector('#' + role + 'Chip .model-value').textContent =
+      option ? option.textContent.replace(/^Default: /, '') : 'Default';
+  }
+  const codexModel = document.getElementById('codexModelInput');
+  const effort = document.getElementById('codexEffortSelect').value;
+  const cloudChip = document.getElementById('codexChip');
+  cloudChip.toggleAttribute('data-off', !codex);
+  cloudChip.title = codex ? 'Cloud Codex can be used for escalation' : 'Cloud Codex is disabled for this run';
+  cloudChip.querySelector('.model-value').textContent = codex
+    ? (codexModel.value || 'Configured default') + (effort ? ' / ' + effort : '')
+    : 'Off';
 }
 function closeRun() {
   detailRequest++;
@@ -964,7 +983,7 @@ document.getElementById('composer').addEventListener('submit', event => {
   event.preventDefault();
   launchRun();
 });
-for (const id of ['qwenCoder', 'enableCodexChk', 'enablePrChk']) {
+for (const id of [...Object.values(localRoles), 'enableCodexChk', 'codexModelInput', 'codexEffortSelect', 'enablePrChk']) {
   document.getElementById(id).addEventListener('change', updateComposerHints);
 }
 document.getElementById('cwdInput').addEventListener('input', updateComposerHints);
