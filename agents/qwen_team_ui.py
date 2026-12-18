@@ -314,8 +314,7 @@ DASHBOARD_HTML = """<!doctype html>
   .brand-name { display:flex; align-items:center; gap:10px; min-width:0; }
   .panel-close { display:inline-flex; align-items:center; justify-content:center; padding:6px; }
   .topbar-leading { display:flex; gap:7px; align-items:center; }
-  .queue-panel { margin:20px 8px 6px; }
-  .queue-panel summary { cursor:pointer; font-weight:650; }
+  .queue-panel { padding:4px 0; }
   .queue-panel .hint { margin:5px 0; }
   .queue-job { padding:7px 0; border-top:1px solid var(--border); overflow-wrap:anywhere; }
   .queue-job .row { margin-top:3px; gap:3px; }
@@ -528,14 +527,6 @@ DASHBOARD_HTML = """<!doctype html>
     </nav>
     <div class="history-head" id="historyTitle">Recent runs</div>
     <div id="runsBody" class="history" aria-labelledby="historyTitle"><p class="empty">No runs yet</p></div>
-    <details class="queue-panel" id="queuePanel">
-      <summary id="queueTitle">GPU queue</summary>
-      <p class="hint">Local-only · No cloud, public search, or publishing.</p>
-      <p id="queueState" class="hint">Loading queue…</p>
-      <button id="queueControl" type="button" class="secondary queue-control" disabled>Resume queue</button>
-      <p id="queueMessage" class="message" role="status"></p>
-      <div id="queueList"></div>
-    </details>
   </div>
   <div class="pane-resize" id="resizeSidebar" role="separator" aria-label="Sidebar width" aria-controls="sidebar" aria-orientation="vertical" tabindex="0" title="Drag or use arrow keys to resize. Double-click to reset."></div>
   </aside>
@@ -597,17 +588,20 @@ DASHBOARD_HTML = """<!doctype html>
         </button>
       </header>
       <div id="runPanelScroll" class="inspector-scroll">
-      <p id="runPanelEmpty" class="hint">Select a run from Recent runs to see its timeline and QA evidence.</p>
       <section id="detailCard" aria-labelledby="detailHeading" hidden>
         <h2 id="detailHeading" tabindex="-1">Run details</h2>
         <p id="detailSummary" class="hint"></p>
         <div class="row"><button id="resumeButton" class="secondary" type="button" hidden>Resume run</button></div>
         <p id="detailMessage" class="message" role="status"></p>
+      </section>
         <div class="run-detail-tabs" role="tablist" aria-label="Run detail views">
           <button id="timelineTab" type="button" class="quiet" role="tab" aria-selected="true" aria-controls="timelineView">Timeline &amp; QA</button>
           <button id="changesTab" type="button" class="quiet" role="tab" aria-selected="false" aria-controls="changesView" tabindex="-1">Changes</button>
+          <button id="queueTitle" type="button" class="quiet" role="tab" aria-selected="false" aria-controls="queueView" tabindex="-1">GPU queue</button>
         </div>
         <div id="timelineView" role="tabpanel" aria-labelledby="timelineTab">
+      <p id="runPanelEmpty" class="hint">Select a run from Recent runs to see its timeline and QA evidence.</p>
+        <div id="timelineContent" hidden>
         <section class="run-section" aria-labelledby="timelineHeading">
           <h3 id="timelineHeading">Run timeline</h3>
           <ol id="runTimeline" class="run-timeline"></ol>
@@ -618,7 +612,10 @@ DASHBOARD_HTML = """<!doctype html>
         </section>
         <details><summary id="detailTitle">Technical details</summary><pre id="detailOut"></pre></details>
         </div>
+        </div>
         <div id="changesView" role="tabpanel" aria-labelledby="changesTab" hidden>
+          <p id="changesEmpty" class="hint">Select a run from Recent runs to see its changes.</p>
+          <div id="changesContent" hidden>
           <div class="row"><button id="refreshChanges" class="secondary" type="button">Refresh changes</button></div>
           <p id="changesStatus" class="hint" role="status"></p>
           <p id="diffLegend" class="hint diff-legend" hidden><span class="diff-delete">− Removed</span><span class="diff-add">+ Added</span></p>
@@ -637,8 +634,15 @@ DASHBOARD_HTML = """<!doctype html>
             </div>
             <p id="localReviewMessage" class="message" role="status"></p>
           </div>
+          </div>
         </div>
-      </section>
+    <div id="queueView" class="queue-panel" role="tabpanel" aria-labelledby="queueTitle" hidden>
+      <p class="hint">Local-only · No cloud, public search, or publishing.</p>
+      <p id="queueState" class="hint">Loading queue…</p>
+      <button id="queueControl" type="button" class="secondary queue-control" disabled>Resume queue</button>
+      <p id="queueMessage" class="message" role="status"></p>
+      <div id="queueList"></div>
+    </div>
       </div>
       <div class="pane-resize" id="resizeRunPanel" role="separator" aria-label="Run details width" aria-controls="runPanel" aria-orientation="vertical" tabindex="0" title="Drag or use arrow keys to resize. Double-click to reset."></div>
     </aside>
@@ -1141,8 +1145,7 @@ runPanel.addEventListener('keydown', event => {
 function closeRun() {
   detailRequest++;
   activeRun = null;
-  document.getElementById('detailCard').hidden = true;
-  document.getElementById('runPanelEmpty').hidden = false;
+  updateRunDetailContext();
   setRunPanel(false);
   renderRuns();
   document.getElementById('taskInput').focus();
@@ -1562,7 +1565,6 @@ async function loadQwenModels() {
   }
   updateComposerHints();
 }
-const queuePanel = document.getElementById('queuePanel');
 const queueList = document.getElementById('queueList');
 const queueControl = document.getElementById('queueControl');
 const queueMessage = document.getElementById('queueMessage');
@@ -1641,7 +1643,6 @@ async function changeJobQueue(payload) {
     queueControl.disabled = false;
   }
 }
-queuePanel.addEventListener('toggle', () => { if (queuePanel.open) refreshJobQueue(); });
 queueControl.addEventListener('click', () => changeJobQueue({action:queuePaused ? 'resume' : 'pause'}));
 document.getElementById('enqueueRun').addEventListener('click', async () => {
   const msg = document.getElementById('launchMsg');
@@ -1653,7 +1654,6 @@ document.getElementById('enqueueRun').addEventListener('click', async () => {
     if (profile) qwen_models[role] = profile;
     if (fallback) qwen_fallbacks[role] = fallback;
   }
-  queuePanel.open = true;
   const added = await changeJobQueue({
     action:'enqueue', task, qwen_models, qwen_fallbacks,
     cwd:document.getElementById('cwdInput').value.trim(),
@@ -1661,6 +1661,11 @@ document.getElementById('enqueueRun').addEventListener('click', async () => {
     enable_pr:document.getElementById('enablePrChk').checked,
     public_repo_confirmed:document.getElementById('publicRepoConsent').checked,
   });
+  if (added) {
+    showRunDetailTab('queue');
+    setRunPanel(true);
+    document.getElementById('runPanelScroll').scrollTop = 0;
+  }
   submittedRunId = null;
   msg.className = added ? 'message' : 'message error';
   msg.textContent = added ? (queuePaused ? 'Added to the paused GPU queue. Choose Resume queue to start.' : 'Added to the GPU queue.') : (queueMessage.textContent || 'Queue operation already in progress.');
@@ -1935,24 +1940,39 @@ async function loadChangesView() {
     if (ticket === changesTicket) changesStatus.textContent = err.message;
   }
 }
-function showRunDetailTab(changes, reconcile = true) {
-  timelineTab.setAttribute('aria-selected', String(!changes));
-  changesTab.setAttribute('aria-selected', String(changes));
-  timelineTab.tabIndex = changes ? -1 : 0;
-  changesTab.tabIndex = changes ? 0 : -1;
-  timelineView.hidden = changes;
-  changesView.hidden = !changes;
-  if (changes && reconcile) loadChangesView();
+const detailTabs = [
+  ['timeline', timelineTab, timelineView],
+  ['changes', changesTab, changesView],
+  ['queue', document.getElementById('queueTitle'), document.getElementById('queueView')],
+];
+function updateRunDetailContext() {
+  for (const id of ['detailCard', 'timelineContent', 'changesContent']) {
+    document.getElementById(id).hidden = !activeRun;
+  }
+  for (const id of ['runPanelEmpty', 'changesEmpty']) {
+    document.getElementById(id).hidden = Boolean(activeRun);
+  }
 }
-timelineTab.addEventListener('click', () => showRunDetailTab(false));
-changesTab.addEventListener('click', () => showRunDetailTab(true));
-for (const tab of [timelineTab, changesTab]) {
+function showRunDetailTab(view) {
+  for (const [name, tab, panel] of detailTabs) {
+    const selected = name === view;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    panel.hidden = !selected;
+  }
+  if (view === 'changes') loadChangesView();
+  if (view === 'queue') refreshJobQueue();
+}
+for (const [index, [name, tab]] of detailTabs.entries()) {
+  tab.addEventListener('click', () => showRunDetailTab(name));
   tab.addEventListener('keydown', event => {
-    if (!['ArrowRight','ArrowLeft','Home','End'].includes(event.key)) return;
+    const count = detailTabs.length;
+    const next = {ArrowRight:(index + 1) % count, ArrowLeft:(index + count - 1) % count, Home:0, End:count - 1}[event.key];
+    if (next === undefined) return;
     event.preventDefault();
-    const changes = event.key === 'End' || (event.key !== 'Home' && tab === timelineTab);
-    showRunDetailTab(changes);
-    (changes ? changesTab : timelineTab).focus();
+    const [nextView, nextTab] = detailTabs[next];
+    showRunDetailTab(nextView);
+    nextTab.focus();
   });
 }
 refreshChanges.addEventListener('click', () => {
@@ -2027,11 +2047,9 @@ async function inspectRun(run, reveal = true, qa = null) {
   const ticket = ++detailRequest;
   activeRun = run;
   renderRuns();
-  const card = document.getElementById('detailCard');
   const msg = document.getElementById('detailMessage');
   const resume = document.getElementById('resumeButton');
-  card.hidden = false;
-  document.getElementById('runPanelEmpty').hidden = true;
+  updateRunDetailContext();
   const heading = document.getElementById('detailHeading');
   heading.textContent = run.task || run.run_id || 'Run details';
   document.getElementById('detailTitle').textContent = 'Technical details / ' + run.run_id;
@@ -2043,7 +2061,7 @@ async function inspectRun(run, reveal = true, qa = null) {
   resume.onclick = canResume ? () => resumeRun(run) : null;
   if (reveal) {
     resetChangesView();
-    showRunDetailTab(false);
+    showRunDetailTab('timeline');
     out.textContent = 'Loading run details...';
     renderRunTimeline(run);
     renderQaReports();
