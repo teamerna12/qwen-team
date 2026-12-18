@@ -465,6 +465,8 @@ DASHBOARD_HTML = """<!doctype html>
   .settings-group { padding:12px 0; border-bottom:1px solid var(--border); min-width:0; }
   .settings-group:last-child { border:0; }
   #performanceDialog { width:min(1000px, calc(100vw - 28px)); }
+  #performanceDialog .settings-head { padding:6px 18px; }
+  #performanceDialog .settings-head button { min-width:32px; min-height:32px; padding:4px; }
   .perf-body { padding:10px 18px 18px; }
   .perf-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr)); gap:10px; }
   .perf-card { padding:10px; min-width:0; border:1px solid var(--border); border-radius:9px; }
@@ -734,8 +736,7 @@ DASHBOARD_HTML = """<!doctype html>
     <form method="dialog"><button type="submit" class="quiet" aria-label="Close performance" autofocus>&times;</button></form>
   </header>
   <div class="perf-body">
-    <p class="hint" id="performanceStatus" role="status"></p>
-    <p class="hint">Live on this PC · last 60 seconds · sampling only while this window is open.</p>
+    <p class="hint" id="performanceStatus" role="status" hidden></p>
     <div class="perf-cards" id="performanceGrid"></div>
   </div>
 </dialog>
@@ -1673,11 +1674,11 @@ async function refreshPerformance(session) {
     const data = await api('GET', '/api/performance');
     if (session !== perfSession || !performanceDialog.open) return;
     if (!data.available) {
+      performanceStatus.hidden = false;
       performanceStatus.textContent = data.reason || 'No metrics available.';
     } else {
-      const gpu = data.gpu?.[0];
-      const prefix = gpu ? gpu.name + (gpu.driver ? ' · Driver ' + gpu.driver : '') + ' · ' : '';
-      performanceStatus.textContent = prefix + 'Last updated ' + new Date(data.sampled_at * 1000).toLocaleTimeString();
+      performanceStatus.textContent = '';
+      performanceStatus.hidden = true;
       if (perfHistory.at(-1)?.sampled_at !== data.sampled_at) {
         perfHistory.push(data);
         while (perfHistory.length > 1 && data.sampled_at - perfHistory[0].sampled_at > 60) perfHistory.shift();
@@ -1685,7 +1686,10 @@ async function refreshPerformance(session) {
       }
     }
   } catch (error) {
-    if (session === perfSession && performanceDialog.open) performanceStatus.textContent = error.message;
+    if (session === perfSession && performanceDialog.open) {
+      performanceStatus.hidden = false;
+      performanceStatus.textContent = error.message;
+    }
   } finally {
     if (session === perfSession && performanceDialog.open) {
       perfTimer = setTimeout(() => refreshPerformance(session), perfPeriodMs);
@@ -1695,6 +1699,7 @@ async function refreshPerformance(session) {
 document.getElementById('performanceButton').addEventListener('click', () => {
   if (performanceDialog.open) return;
   performanceDialog.showModal();
+  performanceStatus.hidden = false;
   performanceStatus.textContent = 'Collecting live metrics…';
   perfHistory.length = 0;
   performanceGrid.replaceChildren();
