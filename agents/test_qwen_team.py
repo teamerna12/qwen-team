@@ -1294,7 +1294,7 @@ class TestWebUISecurity(unittest.TestCase):
         self.assertIn('id="searchResults"', search)
         main, settings = html.split('<dialog id="settingsDialog"', 1)
         settings = settings.split("</dialog>", 1)[0]
-        for control in ('id="settingsButton"', 'id="taskInput"', 'id="runSearch"', 'id="runsBody"', "Emergency STOP"):
+        for control in ('id="settingsButton"', 'id="taskInput"', 'id="runSearch"', 'id="runsBody"', 'id="repoChip"', 'id="sandboxChip"', 'id="startAvailability"', "Emergency STOP"):
             self.assertIn(control, main)
         for control in ('id="cwdInput"', 'id="qwenCoder"', 'id="sandboxForm"', 'id="enableCodexChk"', 'id="enablePrChk"'):
             self.assertIn(control, settings)
@@ -1429,6 +1429,33 @@ class TestWebUISecurity(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertFalse(self.stop_path.exists())
+
+    def test_stop_blocks_start_resume_and_queue_until_cleared(self) -> None:
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        def call(path: str, body: dict, method: str = "POST") -> tuple[int, dict]:
+            code, response = _no_proxy_request(f"{self.base}{path}", method=method, headers=headers, body=body)
+            return code, json.loads(response)
+
+        self.assertEqual(call("/api/stop", {}), (200, {"stop_latch": True}))
+        self.assertTrue(self.stop_path.exists())
+        with mock.patch("subprocess.Popen") as popen:
+            for path, params in (
+                ("/api/runs", {"task": "dashboard stop test"}),
+                ("/api/runs/20261218-080000-abcdef/resume", {}),
+                ("/api/queue", {"queue_file": "queue.jsonl"}),
+            ):
+                with self.subTest(path=path):
+                    code, body = call(path, {"cwd": str(self.tmp), **params})
+                    self.assertEqual(code, 423)
+                    self.assertIn("Clear STOP", body["error"])
+            popen.assert_not_called()
+            self.assertFalse(self.recent_path.exists())
+            self.assertEqual(call("/api/stop", {}, method="DELETE"), (200, {"stop_latch": False}))
+            self.assertFalse(self.stop_path.exists())
+            popen.return_value.pid = 1234
+            code, _ = call("/api/queue", {"cwd": str(self.tmp), "queue_file": "queue.jsonl"})
+            self.assertEqual(code, 202)
+            popen.assert_called_once()
 
     def test_ui_launch_defaults_local_only_no_pr_and_records_preflight_failure(self) -> None:
         launched_cmds: list[list[str]] = []

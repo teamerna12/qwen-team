@@ -207,6 +207,8 @@ DASHBOARD_HTML = """<!doctype html>
   .run { display:flex; align-items:center; gap:7px; white-space:nowrap; }
   .run .icon { width:14px; height:14px; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px; }
+  .launch-target { display:flex; flex-wrap:wrap; gap:6px; margin:9px 0 0; }
+  .launch-target .chip { min-width:0; max-width:100%; text-align:left; overflow-wrap:anywhere; white-space:normal; }
   .mode { margin:10px 2px 0; text-align:center; }
   .message { margin:8px 2px 0; font-size:13px; min-height:18px; }
   .message:empty { min-height:0; margin:0; }
@@ -292,9 +294,14 @@ DASHBOARD_HTML = """<!doctype html>
         <textarea id="taskInput" rows="3" placeholder="Describe your task..." required></textarea>
         <div class="composer-bar">
           <button class="quiet chip" id="coderChip" type="button" onclick="openSettings('qwenCoder')" aria-label="Change Coder model in Settings"><span>Coder: Default</span> <span aria-hidden="true">&#8964;</span></button>
-          <button class="run" id="startRun" type="submit">Start run <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 12 13 0m-5-5 5 5-5 5"/></svg></button>
+          <button class="run" id="startRun" type="submit" aria-describedby="startAvailability" disabled>Start run <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 12 13 0m-5-5 5 5-5 5"/></svg></button>
+        </div>
+        <div class="launch-target" aria-label="Run target">
+          <button type="button" class="quiet chip" id="repoChip" onclick="openSettings('cwdInput')">Repository: C:\Qwen</button>
+          <button type="button" class="quiet chip" id="sandboxChip" onclick="openSettings('btnSandboxOs')">Sandbox: checking...</button>
         </div>
       </form>
+      <p id="startAvailability" class="message" role="status">Checking dashboard status...</p>
       <p id="modeSummary" class="hint mode">Local only &middot; No GitHub push or PR</p>
       <p id="launchMsg" class="message" role="status"></p>
       <section id="detailCard" aria-labelledby="detailHeading" hidden>
@@ -445,6 +452,48 @@ let recentRuns = [];
 let recentKey = '';
 let activeRun = null;
 let detailRequest = 0;
+let submittedRunId = null;
+let latestStop = null;
+let stopBusy = false;
+let launchBusy = false;
+let resumeBusy = false;
+let statusRequest = 0;
+const stopMessage = 'Emergency STOP is active. Select Clear STOP to start or resume a run.';
+
+function updateLaunchControls() {
+  const blocked = latestStop !== false || stopBusy;
+  document.getElementById('startRun').disabled = blocked || launchBusy;
+  document.getElementById('resumeButton').disabled = blocked || resumeBusy;
+  const availability = document.getElementById('startAvailability');
+  availability.textContent = stopBusy ? 'Updating Emergency STOP...'
+    : latestStop === true ? stopMessage
+    : latestStop === null ? 'Waiting for dashboard status before starting a run.' : '';
+  availability.className = 'message' + (latestStop === true ? ' error' : '');
+}
+function showStopState(active) {
+  latestStop = active;
+  const badge = document.getElementById('stopBadge');
+  badge.textContent = active === null ? 'STOP: UNKNOWN' : active ? 'STOP: ACTIVE' : 'STOP: OFF';
+  badge.className = 'pill' + (active === null ? '' : active ? ' err' : ' ok');
+  document.getElementById('clearStopButton').hidden = active === false;
+  updateLaunchControls();
+}
+function showRunState(element, run) {
+  const status = run.status || 'pending';
+  const display = status.charAt(0).toUpperCase() + status.slice(1);
+  const message = [display + ' run ' + run.run_id, run.stage].filter(Boolean).join(' / ') +
+    (run.error ? ': ' + run.error : '');
+  if (element.textContent !== message) element.textContent = message;
+  element.className = 'message' + (['failed','stopped','held','unverified'].includes(status) ? ' error' : '');
+}
+function updateRunViews() {
+  const submitted = recentRuns.find(run => run.run_id === submittedRunId);
+  if (submitted) showRunState(document.getElementById('launchMsg'), submitted);
+  const selected = recentRuns.find(run => activeRun && run.run_id === activeRun.run_id);
+  if (selected && JSON.stringify(selected) !== JSON.stringify(activeRun)) {
+    inspectRun(selected, false);
+  }
+}
 
 function openSettings(focusId) {
   const dialog = document.getElementById('settingsDialog');
@@ -457,6 +506,10 @@ function updateComposerHints() {
   document.getElementById('modeSummary').textContent =
     (codex ? 'Cloud Codex enabled' : 'Local only') + ' / ' +
     (pr ? 'GitHub push and Draft PR enabled' : 'No GitHub push or PR');
+  const repo = document.getElementById('cwdInput').value.trim();
+  const repoChip = document.getElementById('repoChip');
+  repoChip.textContent = 'Repository: ' + (repo || 'not set');
+  repoChip.title = repo;
   const coder = document.getElementById('qwenCoder');
   const selected = coder.selectedOptions[0];
   document.querySelector('#coderChip span').textContent = 'Coder: ' +
@@ -471,6 +524,7 @@ function closeRun() {
 }
 function newTask() {
   document.getElementById('taskInput').value = '';
+  submittedRunId = null;
   document.getElementById('launchMsg').textContent = '';
   closeRun();
 }
@@ -598,8 +652,11 @@ function renderRunList(containerId, filter, palette = false) {
   }
 }
 async function pollStatus() {
+  if (stopBusy) return;
+  const ticket = ++statusRequest;
   try {
     const s = await api('GET', '/api/status');
+    if (ticket !== statusRequest) return;
     const v = s.vram || {};
     const swap = s.llama_swap_running ? ('RUNNING (' + (s.running_models || []).join(', ') + ')') : 'STOPPED';
     const lock = s.gpu_lock && s.gpu_lock.locked ? ('LOCKED by ' + s.gpu_lock.run_id + ' (PID ' + s.gpu_lock.pid + ')') : 'FREE';
@@ -636,15 +693,15 @@ async function pollStatus() {
       image.defaultValue = sbx.docker_image || '';
       image.value = image.defaultValue;
     }
-    const sb = document.getElementById('stopBadge');
-    sb.textContent = s.stop_latch ? 'STOP: ACTIVE' : 'STOP: OFF';
-    sb.className = 'pill ' + (s.stop_latch ? 'err' : 'ok');
+    const sandboxChip = document.getElementById('sandboxChip');
+    sandboxChip.textContent = 'Sandbox: ' + (sbxRunner === 'docker' ? 'Docker' : sbxLabel);
+    sandboxChip.title = sbxLabel;
+    showStopState(s.stop_latch);
 
     const dot = document.getElementById('runtimeDot');
     const mini = document.getElementById('runtimeMini');
     dot.className = 'dot' + (s.stop_latch ? ' err' : s.llama_swap_running ? ' ok' : '');
     mini.textContent = s.gpu_lock?.locked ? 'Pipeline running' : s.llama_swap_running ? 'llama-swap running' : 'llama-swap stopped';
-    document.getElementById('clearStopButton').hidden = !s.stop_latch;
     const runs = Array.isArray(s.recent_runs) ? s.recent_runs : [];
     const key = JSON.stringify(runs);
     if (key !== recentKey) {
@@ -652,17 +709,33 @@ async function pollStatus() {
       recentRuns = runs;
       renderRuns();
     }
+    updateRunViews();
   } catch (e) {
+    if (ticket !== statusRequest) return;
+    showStopState(latestStop === true ? true : null);
+    document.getElementById('sandboxChip').textContent = 'Sandbox: unavailable';
+    document.getElementById('sandboxChip').removeAttribute('title');
     document.getElementById('runtimeDot').className = 'dot err';
     document.getElementById('runtimeMini').textContent = 'Status unavailable';
     document.getElementById('statusBox').textContent = 'Status error: ' + e.message;
   }
 }
 async function setStop(active) {
+  if (stopBusy) return;
+  stopBusy = true;
+  ++statusRequest;
+  updateLaunchControls();
   try {
-    await api(active ? 'POST' : 'DELETE', '/api/stop', {});
+    const result = await api(active ? 'POST' : 'DELETE', '/api/stop', {});
+    showStopState(result.stop_latch);
+  } catch (e) {
+    showStopState(latestStop === true ? true : null);
+    alert(e.message);
+  } finally {
+    stopBusy = false;
+    updateLaunchControls();
     pollStatus();
-  } catch (e) { alert(e.message); }
+  }
 }
 function setSandboxBusy(busy) {
   for (const id of ['btnSandboxOs', 'btnSandboxDocker', 'btnSandboxSave', 'sandboxImage']) {
@@ -805,7 +878,9 @@ async function launchRun() {
   }
   const start = document.getElementById('startRun');
   if (start.disabled) return;
-  start.disabled = true;
+  launchBusy = true;
+  submittedRunId = null;
+  updateLaunchControls();
   msg.className = 'message';
   msg.textContent = 'Starting run...';
   try {
@@ -820,13 +895,17 @@ async function launchRun() {
       codex_reasoning_effort,
       qwen_models,
     });
-    msg.textContent = 'Started run ' + res.run_id + ' (PID ' + res.pid + ')';
+    submittedRunId = res.run_id;
+    msg.textContent = 'Run accepted: ' + res.run_id + '. Waiting for preflight...';
+    updateRunViews();
     pollStatus();
   } catch (e) {
     msg.className = 'message error';
     msg.textContent = 'Error: ' + e.message;
+    pollStatus();
   } finally {
-    start.disabled = false;
+    launchBusy = false;
+    updateLaunchControls();
   }
 }
 async function inspectRun(run, scroll = true) {
@@ -841,28 +920,31 @@ async function inspectRun(run, scroll = true) {
   document.getElementById('detailTitle').textContent = 'Technical details / ' + run.run_id;
   document.getElementById('detailSummary').textContent = [run.status, run.stage, run.branch, run.error].filter(Boolean).join(' / ');
   const out = document.getElementById('detailOut');
-  out.textContent = 'Loading run details...';
   msg.textContent = '';
-  resume.hidden = true;
-  if (scroll) card.scrollIntoView({block:'nearest'});
+  const canResume = ['paused', 'stopped'].includes(run.status);
+  resume.hidden = !canResume;
+  resume.onclick = canResume ? () => resumeRun(run) : null;
+  if (scroll) {
+    out.textContent = 'Loading run details...';
+    card.scrollIntoView({block:'nearest'});
+  }
   try {
     const res = await api('GET', '/api/runs/' + encodeURIComponent(run.run_id) + '?cwd=' + encodeURIComponent(run.repo_dir));
     if (ticket !== detailRequest) return;
     out.textContent = JSON.stringify(res, null, 2);
-    const status = res.state?.status || run.status;
-    if (['paused', 'stopped'].includes(status)) {
-      resume.hidden = false;
-      resume.onclick = () => resumeRun(run);
-    }
   } catch (e) {
-    if (ticket === detailRequest) msg.textContent = 'Could not read run: ' + e.message;
+    if (ticket !== detailRequest) return;
+    out.textContent = ['starting', 'failed'].includes(run.status)
+      ? 'No run artifacts are available yet.'
+      : 'Could not read run artifacts: ' + e.message;
   }
 }
 async function resumeRun(run) {
   const msg = document.getElementById('detailMessage');
   const button = document.getElementById('resumeButton');
   if (button.disabled) return;
-  button.disabled = true;
+  resumeBusy = true;
+  updateLaunchControls();
   try {
     const res = await api('POST', '/api/runs/' + encodeURIComponent(run.run_id) + '/resume', { cwd: run.repo_dir });
     if (activeRun?.run_id === run.run_id) {
@@ -872,8 +954,10 @@ async function resumeRun(run) {
     pollStatus();
   } catch (e) {
     if (activeRun?.run_id === run.run_id) msg.textContent = 'Error: ' + e.message;
+    pollStatus();
   } finally {
-    button.disabled = false;
+    resumeBusy = false;
+    updateLaunchControls();
   }
 }
 document.getElementById('composer').addEventListener('submit', event => {
@@ -883,6 +967,8 @@ document.getElementById('composer').addEventListener('submit', event => {
 for (const id of ['qwenCoder', 'enableCodexChk', 'enablePrChk']) {
   document.getElementById(id).addEventListener('change', updateComposerHints);
 }
+document.getElementById('cwdInput').addEventListener('input', updateComposerHints);
+updateComposerHints();
 pollStatus();
 setInterval(pollStatus, 3000);
 loadQwenModels();
@@ -1101,6 +1187,16 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 recent_path=recent_path,
             )
 
+    def _reject_blocked_launch(self) -> bool:
+        # launch_lock also covers writes to the STOP latch.
+        if self.server.stop_latch_path.exists():
+            self._send_json(423, {"error": "Emergency STOP is active. Select Clear STOP before launching work."})
+            return True
+        if self._is_busy():
+            self._send_json(409, {"error": "GPU or pipeline is currently busy"})
+            return True
+        return False
+
     def _is_busy(self) -> bool:
         if self.server.active_proc is not None and self.server.active_proc.poll() is None:
             return True
@@ -1231,7 +1327,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
 
         if parsed.path == "/api/stop":
-            qwen_team.atomic_write_text(self.server.stop_latch_path, f"STOP set via UI at {qwen_team._utc_now()}\n")
+            with self.server.launch_lock:
+                qwen_team.atomic_write_text(self.server.stop_latch_path, f"STOP set via UI at {qwen_team._utc_now()}\n")
             self._send_json(200, {"stop_latch": True})
             return
 
@@ -1340,8 +1437,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": str(exc)})
                 return
             with self.server.launch_lock:
-                if self._is_busy():
-                    self._send_json(409, {"error": "GPU or pipeline is currently busy"})
+                if self._reject_blocked_launch():
                     return
                 py = qwen_team.resolve_python_exe()
                 rid = time.strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
@@ -1412,8 +1508,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "run_id and cwd are required"})
                 return
             with self.server.launch_lock:
-                if self._is_busy():
-                    self._send_json(409, {"error": "GPU or pipeline is currently busy"})
+                if self._reject_blocked_launch():
                     return
                 py = qwen_team.resolve_python_exe()
                 cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "resume", "--run-id", run_id, "--cwd", cwd]
@@ -1429,8 +1524,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "Valid cwd and queue_file are required"})
                 return
             with self.server.launch_lock:
-                if self._is_busy():
-                    self._send_json(409, {"error": "GPU or pipeline is currently busy"})
+                if self._reject_blocked_launch():
                     return
                 py = qwen_team.resolve_python_exe()
                 local_only, no_pr = self._resolve_opt_in_flags(body)
@@ -1457,9 +1551,11 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/stop":
             try:
-                self.server.stop_latch_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                with self.server.launch_lock:
+                    self.server.stop_latch_path.unlink(missing_ok=True)
+            except OSError as exc:
+                self._send_json(500, {"error": f"Could not clear Emergency STOP: {exc}"})
+                return
             self._send_json(200, {"stop_latch": False})
             return
         self._send_json(404, {"error": "Not found"})
