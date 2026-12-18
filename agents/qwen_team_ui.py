@@ -64,6 +64,9 @@ DASHBOARD_HTML = """<!doctype html>
   .search { position:relative; margin:0 4px 6px; }
   .search .icon { pointer-events:none; position:absolute; left:8px; top:10px; color:var(--muted); }
   .search input { padding:7px 8px 7px 32px; background:#fbfbfb; font-size:13px; }
+  .search-body { padding-top:12px; }
+  .search-body .search { margin:0 0 8px; }
+  .nav { flex-wrap:wrap; }
   .history { display:grid; gap:3px; }
   .history button { width:100%; text-align:left; display:grid; gap:3px; min-width:0; padding:8px; }
   .history button[aria-current="true"] { background:#e8e8e8; }
@@ -143,14 +146,10 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span>Qwen Team</div>
     <nav class="nav" aria-label="Actions">
       <button class="quiet" type="button" onclick="newTask()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New task</button>
+      <button id="searchButton" class="quiet" type="button" onclick="openSearch()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>Search</button>
       <button id="settingsButton" class="quiet" type="button" onclick="openSettings()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 3h4l.5 3 2.4 1.4 2.8-1 2 3.5-2.3 2v2.7l2.3 2-2 3.5-2.8-1-2.4 1.4-.5 2.5h-4l-.5-2.5-2.4-1.4-2.8 1-2-3.5 2.3-2v-2.7l-2.3-2 2-3.5 2.8 1L9.5 6z" transform="translate(0 -1)"/><circle cx="12" cy="12" r="3"/></svg>Settings</button>
     </nav>
     <div class="history-head" id="historyTitle">Recent runs</div>
-    <div class="search">
-      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>
-      <label for="runSearch" class="sr-only">Search recent runs</label>
-      <input id="runSearch" type="search" placeholder="Search runs" oninput="renderRuns()"/>
-    </div>
     <div id="runsBody" class="history" aria-labelledby="historyTitle"><p class="empty">No runs yet</p></div>
   </aside>
 
@@ -189,6 +188,18 @@ DASHBOARD_HTML = """<!doctype html>
     </main>
   </div>
 </div>
+
+<dialog id="searchDialog" aria-labelledby="searchHeading">
+  <header class="settings-head"><h2 id="searchHeading">Search runs</h2><form method="dialog"><button class="secondary" aria-label="Close search" type="submit">&times;</button></form></header>
+  <div class="settings-body search-body">
+    <div class="search">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>
+      <label for="runSearch" class="sr-only">Search recent runs</label>
+      <input id="runSearch" type="search" placeholder="Search runs" oninput="renderSearchResults()"/>
+    </div>
+    <div id="searchResults" class="history" aria-label="Search results"></div>
+  </div>
+</dialog>
 
 <dialog id="settingsDialog" aria-labelledby="settingsHeading">
   <header class="settings-head"><h2 id="settingsHeading">Settings</h2><form method="dialog"><button class="secondary" aria-label="Close settings" type="submit">&times;</button></form></header>
@@ -306,15 +317,29 @@ function closeRun() {
 function newTask() {
   document.getElementById('taskInput').value = '';
   document.getElementById('launchMsg').textContent = '';
-  document.getElementById('runSearch').value = '';
   closeRun();
 }
-function renderRuns() {
+function openSearch() {
+  const dialog = document.getElementById('searchDialog');
+  if (!dialog.open) dialog.showModal();
+  const input = document.getElementById('runSearch');
+  input.value = '';
+  renderSearchResults();
+  input.focus();
+}
+function renderSearchResults() {
   const filter = document.getElementById('runSearch').value.trim().toLowerCase();
+  renderRunList('searchResults', filter);
+}
+function renderRuns() {
+  renderRunList('runsBody', '');
+  if (document.getElementById('searchDialog').open) renderSearchResults();
+}
+function renderRunList(containerId, filter) {
   const matching = recentRuns.filter(r =>
     [r.task, r.run_id, r.branch, r.stage, r.status].some(s => String(s || '').toLowerCase().includes(filter))
   );
-  const container = document.getElementById('runsBody');
+  const container = document.getElementById(containerId);
   const focusedId = container.contains(document.activeElement) ? document.activeElement.dataset.runId : '';
   container.replaceChildren();
   if (!matching.length) {
@@ -338,7 +363,10 @@ function renderRuns() {
     meta.className = 'history-meta';
     meta.textContent = [r.status, r.stage].filter(Boolean).join(' / ');
     button.append(label, meta);
-    button.addEventListener('click', () => inspectRun(r));
+    button.addEventListener('click', () => {
+      if (containerId === 'searchResults') document.getElementById('searchDialog').close();
+      inspectRun(r);
+    });
     container.appendChild(button);
     if (focusedId && focusedId === r.run_id) button.focus({preventScroll:true});
   }

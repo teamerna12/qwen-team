@@ -1248,6 +1248,12 @@ class TestWebUISecurity(unittest.TestCase):
     def test_ui_keeps_safety_controls_outside_settings(self) -> None:
         code, html = _no_proxy_request(f"{self.base}/")
         self.assertEqual(code, 200)
+        sidebar = html.split("</aside>", 1)[0]
+        self.assertIn('id="searchButton"', sidebar)
+        self.assertNotIn('id="runSearch"', sidebar)
+        search = html.split('<dialog id="searchDialog"', 1)[1].split('</dialog>', 1)[0]
+        self.assertIn('id="runSearch"', search)
+        self.assertIn('id="searchResults"', search)
         main, settings = html.split('<dialog id="settingsDialog"', 1)
         settings = settings.split("</dialog>", 1)[0]
         for control in ('id="settingsButton"', 'id="taskInput"', 'id="runSearch"', 'id="runsBody"', "Emergency STOP"):
