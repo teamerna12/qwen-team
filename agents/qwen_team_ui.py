@@ -429,7 +429,14 @@ DASHBOARD_HTML = """<!doctype html>
   .run-detail-tabs { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--border); margin:12px 0; }
   .run-detail-tabs button { padding:6px 9px; border-radius:7px 7px 0 0; }
   .run-detail-tabs [aria-selected="true"] { background:#ededed; border-bottom:2px solid var(--ink); }
-  .changes-diff { max-height:38vh; white-space:pre; }
+  .changes-diff { max-height:38vh; white-space:pre; padding:5px 0; background:#fcfcfd; }
+  .diff-line { display:inline-block; min-width:100%; padding:0 8px; border-left:3px solid transparent; }
+  .diff-add { color:#14532d; background:#e9f7ed; border-color:#3b9056; }
+  .diff-delete { color:#8d1c24; background:#fcecee; border-color:#c85159; }
+  .diff-hunk { color:#274e71; background:#eaf2f9; border-color:#7698b7; }
+  .diff-header { color:#414b57; background:#f0f2f4; font-weight:600; }
+  .diff-legend { display:flex; flex-wrap:wrap; gap:8px; margin:5px 0 0; }
+  .diff-legend span { padding:2px 7px; border-radius:4px; }
   .changes-review textarea { display:block; resize:vertical; min-height:58px; }
   .changes-review p { white-space:pre-wrap; overflow-wrap:anywhere; }
   @media (max-width:1050px) {
@@ -614,6 +621,7 @@ DASHBOARD_HTML = """<!doctype html>
         <div id="changesView" role="tabpanel" aria-labelledby="changesTab" hidden>
           <div class="row"><button id="refreshChanges" class="secondary" type="button">Refresh changes</button></div>
           <p id="changesStatus" class="hint" role="status"></p>
+          <p id="diffLegend" class="hint diff-legend" hidden><span class="diff-delete">− Removed</span><span class="diff-add">+ Added</span></p>
           <pre id="changesDiff" class="changes-diff" aria-label="Git diff" tabindex="0" hidden></pre>
           <div class="changes-review">
             <p id="lastLocalReview" class="hint" hidden></p>
@@ -1865,9 +1873,38 @@ function resetChangesView() {
   localReviewMessage.textContent = '';
   changesStatus.textContent = '';
   changesDiff.hidden = true;
+  document.getElementById('diffLegend').hidden = true;
   changesDiff.textContent = '';
   lastLocalReview.hidden = true;
   setChangesControls();
+}
+function showColoredDiff(diff) {
+  const fragment = document.createDocumentFragment();
+  const lines = diff.split('\\n');
+  let hunk = false;
+  for (const [index, line] of lines.entries()) {
+    const row = document.createElement('span');
+    row.className = 'diff-line';
+    if (line.startsWith('diff --git ')) {
+      hunk = false;
+      row.classList.add('diff-header');
+    } else if (line.startsWith('@@')) {
+      hunk = true;
+      row.classList.add('diff-hunk');
+    } else if (hunk && line.startsWith('+')) {
+      row.classList.add('diff-add');
+    } else if (hunk && line.startsWith('-')) {
+      row.classList.add('diff-delete');
+    } else if (!hunk && (line.startsWith('--- ') || line.startsWith('+++ '))) {
+      row.classList.add('diff-header');
+    }
+    row.textContent = line;
+    fragment.appendChild(row);
+    if (index < lines.length - 1) fragment.appendChild(document.createTextNode('\\n'));
+  }
+  changesDiff.replaceChildren(fragment);
+  changesDiff.hidden = !diff;
+  document.getElementById('diffLegend').hidden = !diff;
 }
 async function loadChangesView() {
   const run = activeRun;
@@ -1878,6 +1915,7 @@ async function loadChangesView() {
   setChangesControls();
   changesStatus.textContent = 'Loading the local Git diff...';
   changesDiff.hidden = true;
+  document.getElementById('diffLegend').hidden = true;
   lastLocalReview.hidden = true;
   try {
     const result = await api('GET', '/api/run-changes/' + encodeURIComponent(run.run_id));
@@ -1891,8 +1929,7 @@ async function loadChangesView() {
     if (!result.diff) caveats.push('No changes to display.');
     if (result.diff && !result.decision_allowed) caveats.push('Review decisions require a complete text diff and a stopped or completed run.');
     changesStatus.textContent = [result.source, result.commit ? result.commit.slice(0,12) : null, ...caveats].filter(Boolean).join(' · ');
-    changesDiff.textContent = result.diff;
-    changesDiff.hidden = !result.diff;
+    showColoredDiff(result.diff || '');
     showReviewedSnapshot(result);
   } catch (err) {
     if (ticket === changesTicket) changesStatus.textContent = err.message;
