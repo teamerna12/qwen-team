@@ -1837,7 +1837,7 @@ publishReviewedDraft.addEventListener('click', async () => {
   const run = activeRun;
   const snapshot = changesSnapshot;
   if (!run || !snapshot?.publish_waiting || !snapshot.decision_allowed || snapshot.review?.decision !== 'approved' || pendingDecision) return;
-  if (!window.confirm('Send this exact reviewed commit to GitHub and open a draft pull request?')) return;
+  if (!window.confirm('Push commit ' + snapshot.commit.slice(0,12) + ' to ' + snapshot.publish_target + ' and open a draft pull request?')) return;
   const ticket = changesTicket;
   pendingDecision = true;
   setChangesControls();
@@ -1891,6 +1891,7 @@ async function inspectRun(run, reveal = true, qa = null) {
   try {
     const res = await api('GET', '/api/runs/' + encodeURIComponent(run.run_id) + '?cwd=' + encodeURIComponent(run.repo_dir));
     if (ticket !== detailRequest) return;
+    if (run.stage === 'publish' && res.state?.publish_state?.review_required) resume.hidden = true;
     renderRunTimeline(run, res);
     renderQaReports(res);
     if (pendingQaTarget?.run === run.run_id && !runPanel.hidden) {
@@ -2585,7 +2586,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 run_dir = repo / ".qwen-team" / "runs" / rid
                 state = _read_run_object(run_dir / "state.json")
                 pub = state.get("publish_state")
-                if (state.get("status") != "paused" or state.get("stage") != "publish"
+                if (state.get("status") not in ("paused", "stopped") or state.get("stage") != "publish"
                         or not isinstance(pub, dict) or not pub.get("review_required") or not pub.get("review_target")):
                     self._send_json(409, {"error":"This run is not ready for reviewed GitHub publishing."})
                     return

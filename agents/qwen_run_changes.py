@@ -188,8 +188,10 @@ def preview(recent_path: Path, run_id: str) -> tuple[dict[str, Any], Path]:
         "source": source, "base": base, "commit": commit, "diff": diff, "fingerprint": digest,
         "truncated": clipped, "untracked_omitted": untracked, "binary_omitted": binary,
         "non_utf8_omitted": non_utf8, "decision_allowed": decision_allowed,
-        "publish_waiting": bool(state.get("status") == "paused" and state.get("stage") == "publish"
-                                and _dict(state.get("publish_state")).get("review_required")),
+        "publish_waiting": bool(state.get("status") in {"paused", "stopped"} and state.get("stage") == "publish"
+                                and _dict(state.get("publish_state")).get("review_required")
+                                and _dict(state.get("publish_state")).get("review_target")),
+        "publish_target": _dict(state.get("publish_state")).get("review_target"),
         "review": review if review.get("fingerprint") == digest and complete else None,
         "review_stale": bool(review and (review.get("fingerprint") != digest or not complete)),
     }, run_dir

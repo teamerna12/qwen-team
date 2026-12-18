@@ -2625,7 +2625,7 @@ def resume_pipeline(
     state = json.loads(state_path.read_text(encoding="utf-8"))
     if state.get("status") in ("completed", "held", "failed", "unverified"):
         raise RuntimeError(f"Run '{rid}' is already in terminal state '{state.get('status')}' and cannot be resumed.")
-    if reviewed_publish_revision and (state.get("status") != "paused" or state.get("stage") != "publish"
+    if reviewed_publish_revision and (state.get("status") not in ("paused", "stopped") or state.get("stage") != "publish"
                                      or not (state.get("publish_state") or {}).get("review_required")):
         raise ValueError("This run is not waiting for reviewed publishing.")
     ws_path = Path(state["workspace_dir"])
