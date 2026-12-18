@@ -154,8 +154,23 @@ DASHBOARD_HTML = """<!doctype html>
   .search { position:relative; margin:0 4px 6px; }
   .search .icon { pointer-events:none; position:absolute; left:8px; top:10px; color:var(--muted); }
   .search input { padding:7px 8px 7px 32px; background:#fbfbfb; font-size:13px; }
-  .search-body { padding-top:12px; }
-  .search-body .search { margin:0 0 8px; }
+  #searchDialog { width:min(770px,calc(100vw - 28px)); height:min(575px,calc(100dvh - 30px)); }
+  #searchDialog[open] { display:grid; grid-template-rows:auto minmax(0,1fr) auto; overflow:hidden; }
+  .palette-head { display:flex; align-items:center; min-height:64px; padding:10px 15px 10px 20px; border-bottom:1px solid #eeeeee; }
+  .palette-head #runSearch { border:none; background:transparent; padding:6px 0; font-size:18px; }
+  .palette-head #runSearch:focus-visible { outline:none; }
+  .palette-head button { padding:4px 9px; color:var(--muted); font-size:20px; font-weight:450; }
+  .palette-body { overflow:auto; padding:8px 9px 15px; }
+  .palette-label { font-size:12px; color:var(--muted); font-weight:580; margin:7px 10px 5px; }
+  #searchActionsSection { margin-top:12px; }
+  .palette-list { display:grid; gap:2px; }
+  .palette-row { width:100%; display:grid; grid-template-columns:17px minmax(0,1fr) auto; align-items:center; gap:9px; text-align:left; padding:7px 10px; font-weight:540; min-height:36px; }
+  .palette-row .icon { width:15px; height:15px; color:var(--muted); }
+  .palette-row[aria-current="true"], .palette-row:focus-visible { background:#ececec; }
+  .palette-footer { display:flex; align-items:center; gap:14px; color:var(--muted); border-top:1px solid #eeeeee; padding:10px 16px; font-size:12px; }
+  .palette-footer > :last-child { margin-left:auto; white-space:nowrap; }
+  .palette-footer kbd { font:inherit; border:1px solid var(--border); border-radius:4px; background:#fafafa; padding:1px 4px; }
+  @media (max-width:370px) { .palette-footer { gap:7px; padding-inline:9px; } }
   .nav { flex-wrap:wrap; }
   .history { display:grid; gap:3px; }
   .history button { width:100%; text-align:left; display:grid; gap:3px; min-width:0; padding:8px; }
@@ -293,16 +308,35 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 </div>
 
-<dialog id="searchDialog" aria-labelledby="searchHeading">
-  <header class="settings-head"><h2 id="searchHeading">Search runs</h2><form method="dialog"><button class="secondary" aria-label="Close search" type="submit">&times;</button></form></header>
-  <div class="settings-body search-body">
-    <div class="search">
-      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>
-      <label for="runSearch" class="sr-only">Search recent runs</label>
-      <input id="runSearch" type="search" placeholder="Search runs" oninput="renderSearchResults()"/>
-    </div>
-    <div id="searchResults" class="history" aria-label="Search results"></div>
+<dialog id="searchDialog" aria-label="Search">
+  <header class="palette-head">
+    <label for="runSearch" class="sr-only">Search recent runs and actions</label>
+    <input id="runSearch" type="search" placeholder="Search" aria-controls="searchResults searchActions" autocomplete="off" oninput="renderSearchResults(true)"/>
+    <form method="dialog"><button class="quiet" aria-label="Close search" type="submit">&times;</button></form>
+  </header>
+  <div class="palette-body">
+    <section aria-labelledby="searchRecentsTitle">
+      <h2 id="searchRecentsTitle" class="palette-label">Recents</h2>
+      <div id="searchResults" class="palette-list" aria-live="polite"></div>
+    </section>
+    <section id="searchActionsSection" aria-labelledby="searchActionsTitle">
+      <h2 id="searchActionsTitle" class="palette-label">Actions</h2>
+      <div id="searchActions" class="palette-list">
+        <button type="button" class="quiet palette-row" data-palette-action="New task">
+          <svg class="icon palette-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          <span>New</span>
+        </button>
+        <button type="button" class="quiet palette-row" data-palette-action="Settings">
+          <svg class="icon palette-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 3h4l.5 3 2.4 1.4 2.8-1 2 3.5-2.3 2v2.7l2.3 2-2 3.5-2.8-1-2.4 1.4-.5 2.5h-4l-.5-2.5-2.4-1.4-2.8 1-2-3.5 2.3-2v-2.7l-2.3-2 2-3.5 2.8 1L9.5 6z" transform="translate(0 -1)"/><circle cx="12" cy="12" r="3"/></svg>
+          <span>Settings</span>
+        </button>
+      </div>
+    </section>
   </div>
+  <footer class="palette-footer" aria-label="Keyboard shortcuts">
+    <span>Close <kbd>Esc</kbd></span><span>Navigate <kbd>&uarr;</kbd> <kbd>&darr;</kbd></span>
+    <span>Open <kbd>&crarr;</kbd></span>
+  </footer>
 </dialog>
 
 <dialog id="settingsDialog" aria-labelledby="settingsHeading">
@@ -440,23 +474,81 @@ function newTask() {
   document.getElementById('launchMsg').textContent = '';
   closeRun();
 }
+const paletteDialog = document.getElementById('searchDialog');
+const paletteInput = document.getElementById('runSearch');
+const paletteActions = Array.from(document.querySelectorAll('[data-palette-action]'));
+let paletteIndex = 0;
 function openSearch() {
-  const dialog = document.getElementById('searchDialog');
-  if (!dialog.open) dialog.showModal();
-  const input = document.getElementById('runSearch');
-  input.value = '';
-  renderSearchResults();
-  input.focus();
+  if (!paletteDialog.open) paletteDialog.showModal();
+  paletteInput.value = '';
+  renderSearchResults(true);
+  paletteInput.focus();
 }
-function renderSearchResults() {
-  const filter = document.getElementById('runSearch').value.trim().toLowerCase();
-  renderRunList('searchResults', filter);
+function paletteRows() {
+  return Array.from(paletteDialog.querySelectorAll('.palette-row:not([hidden])'));
 }
+function markPalette(index, scroll = false) {
+  const rows = paletteRows();
+  if (!rows.length) return;
+  paletteIndex = Math.max(0, Math.min(index, rows.length - 1));
+  rows.forEach((row, i) => {
+    if (i === paletteIndex) row.setAttribute('aria-current', 'true');
+    else row.removeAttribute('aria-current');
+  });
+  if (scroll) rows[paletteIndex].scrollIntoView({block:'nearest'});
+}
+function relativeRunTime(run) {
+  const stamp = Date.parse(run.updated_at || '');
+  if (!Number.isFinite(stamp)) return run.status || '';
+  const elapsed = Math.max(0, Date.now() - stamp);
+  if (elapsed < 60000) return 'Just now';
+  const format = new Intl.RelativeTimeFormat(document.documentElement.lang || 'en', {numeric:'auto'});
+  if (elapsed < 3600000) return format.format(-Math.floor(elapsed / 60000), 'minute');
+  if (elapsed < 86400000) return format.format(-Math.floor(elapsed / 3600000), 'hour');
+  return format.format(-Math.floor(elapsed / 86400000), 'day');
+}
+function renderSearchResults(reset = false) {
+  if (reset) paletteIndex = 0;
+  const filter = paletteInput.value.trim().toLowerCase();
+  renderRunList('searchResults', filter, true);
+  for (const button of paletteActions) button.hidden = !button.dataset.paletteAction.toLowerCase().includes(filter);
+  document.getElementById('searchActionsSection').hidden = paletteActions.every(button => button.hidden);
+  markPalette(paletteIndex);
+}
+for (const button of paletteActions) {
+  button.addEventListener('click', () => {
+    paletteDialog.close();
+    if (button.dataset.paletteAction === 'Settings') openSettings();
+    else newTask();
+  });
+}
+paletteDialog.addEventListener('focusin', event => {
+  const i = paletteRows().indexOf(event.target);
+  if (i >= 0) markPalette(i);
+});
+paletteDialog.addEventListener('keydown', event => {
+  if (event.isComposing) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    paletteDialog.close();
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    const rows = paletteRows();
+    if (!rows.length) return;
+    event.preventDefault();
+    const delta = event.key === 'ArrowDown' ? 1 : -1;
+    const i = (paletteIndex + delta + rows.length) % rows.length;
+    if (event.target !== paletteInput) rows[i].focus({preventScroll:true});
+    markPalette(i, true);
+  } else if (event.key === 'Enter' && event.target === paletteInput) {
+    event.preventDefault();
+    paletteRows()[paletteIndex]?.click();
+  }
+});
 function renderRuns() {
   renderRunList('runsBody', '');
-  if (document.getElementById('searchDialog').open) renderSearchResults();
+  if (paletteDialog.open) renderSearchResults();
 }
-function renderRunList(containerId, filter) {
+function renderRunList(containerId, filter, palette = false) {
   const matching = recentRuns.filter(r =>
     [r.task, r.run_id, r.branch, r.stage, r.status].some(s => String(s || '').toLowerCase().includes(filter))
   );
@@ -473,9 +565,9 @@ function renderRunList(containerId, filter) {
   for (const r of matching) {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'quiet';
+    button.className = palette ? 'quiet palette-row' : 'quiet';
     button.dataset.runId = r.run_id || '';
-    if (activeRun && activeRun.run_id === r.run_id) button.setAttribute('aria-current', 'true');
+    if (!palette && activeRun && activeRun.run_id === r.run_id) button.setAttribute('aria-current', 'true');
     const label = document.createElement('span');
     label.className = 'history-title';
     label.textContent = r.task || r.run_id || 'Untitled run';
@@ -483,7 +575,20 @@ function renderRunList(containerId, filter) {
     const meta = document.createElement('span');
     meta.className = 'history-meta';
     meta.textContent = [r.status, r.stage].filter(Boolean).join(' / ');
-    button.append(label, meta);
+    if (palette) {
+      const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      icon.setAttribute('viewBox', '0 0 24 24');
+      icon.setAttribute('class', 'icon');
+      icon.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS(icon.namespaceURI, 'path');
+      path.setAttribute('d', 'M4 4h16v12H9l-5 4z');
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke-width', '1.5');
+      icon.appendChild(path);
+      meta.textContent = relativeRunTime(r);
+      button.append(icon, label, meta);
+    } else button.append(label, meta);
     button.addEventListener('click', () => {
       if (containerId === 'searchResults') document.getElementById('searchDialog').close();
       inspectRun(r);
