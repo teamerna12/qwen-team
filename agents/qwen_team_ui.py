@@ -125,6 +125,82 @@ def _save_context_config(path: Path, original: bytes, overrides: Any) -> None:
         tmp.unlink(missing_ok=True)
 
 
+
+def _read_run_object(path: Path, limit: int = 2_000_000) -> dict[str, Any]:
+    try:
+        if path.resolve().parent != path.parent.resolve():
+            return {}
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+        result = json.loads(data) if len(data) <= limit else {}
+        return result if isinstance(result, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _qa_reports(run_dir: Path) -> list[dict[str, Any]]:
+    def normalize(data: dict[str, Any], label: str, post_codex: bool = False) -> dict[str, Any]:
+        evidence = data.get("test_evidence")
+        if not isinstance(evidence, dict):
+            evidence = {}
+        def count(value: Any) -> int:
+            return value if type(value) is int and value >= 0 else 0
+
+        verified_count = count(data.get("tests_executed"))
+        reported = data.get("verification_status")
+        ok = data.get("validation_passed" if post_codex else "passed") is True
+        status = "verified" if reported == "verified" and ok and verified_count > 0 else (
+            "failed" if reported == "failed" else "unverified"
+        )
+        raw_output = str(data.get("validation_output" if post_codex else "error_output") or "")
+        reason = str(evidence.get("reason") or "") if status == "unverified" else ""
+        return {
+            "label": label,
+            "status": status,
+            "model": str(data.get("model") or "")[:150],
+            "runner": str(evidence.get("runner_detected") or "")[:70],
+            "verified_count": verified_count if status == "verified" else 0,
+            "observed_count": count(evidence.get("tests_executed")),
+            "reason": reason[:600],
+            "output": raw_output[-1800:] if status != "verified" and raw_output != reason else "",
+        }
+
+    reports = []
+    codex = _read_run_object(run_dir / "codex_result.json")
+    if codex and "verification_status" in codex:
+        reports.append(normalize(codex, "After Codex", post_codex=True))
+    attempts = []
+    for path in run_dir.glob("test_report_attempt_*.json"):
+        match = re.fullmatch(r"test_report_attempt_([0-9]{1,8})\.json", path.name)
+        if match:
+            attempts.append((int(match.group(1)), path))
+    for attempt, path in sorted(attempts, reverse=True)[:8]:
+        report = _read_run_object(path)
+        if report:
+            reports.append(normalize(report, f"QA attempt {attempt}"))
+    return reports
+
+
+def _audit_tail(path: Path) -> list[dict[str, Any]]:
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            offset = max(0, size - 128_000)
+            stream.seek(offset)
+            lines = stream.read(128_000).splitlines()
+    except OSError:
+        return []
+    result = []
+    for line in lines[1 if offset else 0:][-50:]:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            result.append(event)
+    return result
+
+
 DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -224,6 +300,17 @@ DASHBOARD_HTML = """<!doctype html>
   #detailCard { margin-top:24px; padding:15px; border:1px solid var(--border); background:var(--paper); border-radius:13px; }
   .detail-head, .settings-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   h2 { margin:0; font-size:17px; letter-spacing:-.02em; }
+  .run-section { margin:16px 0; }
+  .run-section h3 { font-size:14px; margin:0 0 8px; }
+  .run-timeline { display:grid; gap:4px; list-style:none; margin:0; padding:0; }
+  .run-step { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 10px; align-items:start; padding:8px 10px; border-left:2px solid var(--border); background:#f8f8f8; border-radius:0 7px 7px 0; overflow-wrap:anywhere; }
+  .run-step[aria-current] { border-left-color:#474747; background:#f0f0f0; }
+  .run-step small { grid-column:1/-1; color:var(--muted); }
+  .step-status { text-align:right; }
+  .qa-card { margin:6px 0; padding:8px 10px; border:1px solid var(--border); border-radius:8px; }
+  .qa-card summary { cursor:pointer; white-space:normal; overflow-wrap:anywhere; }
+  .qa-card p { margin:6px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .qa-card pre { white-space:pre-wrap; overflow-wrap:anywhere; }
   #detailSummary { margin:6px 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; }
   pre { padding:10px; background:#f7f7f7; border:1px solid var(--border); border-radius:8px; max-height:300px; overflow:auto; font-size:12px; }
   dialog { width:min(570px, calc(100vw - 24px)); max-height:min(88dvh,850px); padding:0; border:1px solid var(--border); border-radius:17px; background:var(--paper); color:var(--text); box-shadow:0 15px 70px #1112; }
@@ -319,6 +406,14 @@ DASHBOARD_HTML = """<!doctype html>
         <p id="detailSummary" class="hint"></p>
         <div class="row"><button id="resumeButton" class="secondary" type="button" hidden>Resume run</button></div>
         <p id="detailMessage" class="message" role="status"></p>
+        <section class="run-section" aria-labelledby="timelineHeading">
+          <h3 id="timelineHeading">Run timeline</h3>
+          <ol id="runTimeline" class="run-timeline"></ol>
+        </section>
+        <section class="run-section" aria-labelledby="qaHeading">
+          <h3 id="qaHeading">QA evidence</h3>
+          <div id="qaReports"></div>
+        </section>
         <details><summary id="detailTitle">Technical details</summary><pre id="detailOut"></pre></details>
       </section>
     </main>
@@ -462,6 +557,7 @@ let recentRuns = [];
 let recentKey = '';
 let activeRun = null;
 let detailRequest = 0;
+let qaKey = '';
 let submittedRunId = null;
 let latestStop = null;
 let stopBusy = false;
@@ -729,6 +825,7 @@ async function pollStatus() {
       renderRuns();
     }
     updateRunViews();
+    refreshElapsedTimes();
   } catch (e) {
     if (ticket !== statusRequest) return;
     showStopState(latestStop === true ? true : null);
@@ -927,6 +1024,106 @@ async function launchRun() {
     updateLaunchControls();
   }
 }
+const terminalStatuses = new Set(['completed', 'failed', 'paused', 'held', 'stopped', 'unverified']);
+function stageTitle(stage) {
+  const labels = {init:'Setup', preflight:'Preflight', plan:'Planner', review:'Reviewer',
+    post_codex_review:'Reviewer after Codex', codex_escalate:'ChatGPT / Codex', publish:'Finalize'};
+  if (labels[stage]) return labels[stage];
+  const attempt = /^(code_attempt|test_attempt|triage)_(\\d+)$/.exec(stage || '');
+  if (!attempt) return stage || 'Waiting for preflight';
+  const roles = {code_attempt:'Coder', test_attempt:'QA / Tester', triage:'Planner / Triage'};
+  return roles[attempt[1]] + ' · Attempt ' + attempt[2];
+}
+function refreshElapsedTimes() {
+  for (const node of document.querySelectorAll('#runTimeline [data-start]')) {
+    const start = Date.parse(node.dataset.start);
+    const end = node.dataset.end ? Date.parse(node.dataset.end) : Date.now();
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    const sec = Math.max(0, Math.floor((end - start) / 1000));
+    node.textContent = sec >= 60 ? Math.floor(sec/60) + 'm ' + sec%60 + 's' : sec + 's';
+  }
+}
+function renderRunTimeline(run, data = {}) {
+  const list = document.getElementById('runTimeline');
+  const state = data.state || {};
+  const status = run.status || state.status;
+  const terminal = terminalStatuses.has(status);
+  const hasHistory = Array.isArray(state.timeline) && state.timeline.length > 0;
+  const stage = run.stage || state.stage;
+  const steps = hasHistory ? state.timeline.slice(-80) : [{stage}];
+  list.replaceChildren();
+  for (const [index, step] of steps.entries()) {
+    if (!step || typeof step !== 'object') continue;
+    const last = index === steps.length - 1;
+    const current = last && !terminal && !step.ended_at;
+    const interrupted = last && terminal && !step.ended_at;
+    const node = document.createElement('li');
+    node.className = 'run-step';
+    if (current) node.setAttribute('aria-current','step');
+    const name = document.createElement('strong');
+    name.textContent = stageTitle(step.stage);
+    const badge = document.createElement('span');
+    badge.className = 'hint step-status';
+    const loading = /^(plan|review|post_codex_review|code_attempt_\\d+|test_attempt_\\d+|triage_\\d+)$/.test(step.stage || '');
+    badge.textContent = interrupted ? status[0].toUpperCase() + status.slice(1)
+      : current ? (hasHistory && loading && !step.model ? 'Preparing model' : (status === 'starting' ? 'Starting' : 'In progress'))
+      : (step.outcome || 'Finished');
+    const meta = document.createElement('small');
+    if (step.model) meta.append(document.createTextNode(step.model));
+    if (step.started_at) {
+      if (step.model) meta.append(document.createTextNode(' · '));
+      const elapsed = document.createElement('span');
+      elapsed.dataset.start = step.started_at;
+      elapsed.dataset.end = step.ended_at || (interrupted ? (run.updated_at || state.updated_at || step.started_at) : '');
+      meta.appendChild(elapsed);
+    } else if (!hasHistory) {
+      meta.textContent = 'Stage history is not available yet.';
+    }
+    node.append(name, badge, meta);
+    list.appendChild(node);
+  }
+  refreshElapsedTimes();
+}
+function renderQaReports(data) {
+  const entries = data?.qa_reports || [];
+  const key = data === undefined ? 'loading' : JSON.stringify(entries);
+  if (qaKey === key) return;
+  const container = document.getElementById('qaReports');
+  container.replaceChildren();
+  qaKey = key;
+  if (!entries.length) {
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = data === undefined ? 'Checking QA evidence...' : 'No QA evidence recorded for this run yet.';
+    container.appendChild(note);
+    return;
+  }
+  for (const [index, report] of entries.entries()) {
+    const card = document.createElement('details');
+    card.className = 'qa-card';
+    card.open = index === 0;
+    const heading = document.createElement('summary');
+    const status = {verified:'Passed', failed:'Failed', unverified:'Unverified'}[report.status] || 'Not recorded';
+    heading.textContent = report.label + ' · ' + status;
+    const facts = document.createElement('p');
+    facts.className = 'hint';
+    const counts = report.status === 'verified' ? report.verified_count + ' passing tests verified'
+      : report.observed_count > 0 ? report.observed_count + ' tests detected; pass not verified' : 'No passing test evidence';
+    facts.textContent = [report.model, counts, report.runner && 'Runner: ' + report.runner].filter(Boolean).join(' · ');
+    card.append(heading, facts);
+    if (report.reason) {
+      const reason = document.createElement('p');
+      reason.textContent = report.reason;
+      card.appendChild(reason);
+    }
+    if (report.output) {
+      const output = document.createElement('pre');
+      output.textContent = report.output;
+      card.appendChild(output);
+    }
+    container.appendChild(card);
+  }
+}
 async function inspectRun(run, scroll = true) {
   const ticket = ++detailRequest;
   activeRun = run;
@@ -945,14 +1142,21 @@ async function inspectRun(run, scroll = true) {
   resume.onclick = canResume ? () => resumeRun(run) : null;
   if (scroll) {
     out.textContent = 'Loading run details...';
+    renderRunTimeline(run);
+    renderQaReports();
     card.scrollIntoView({block:'nearest'});
   }
   try {
     const res = await api('GET', '/api/runs/' + encodeURIComponent(run.run_id) + '?cwd=' + encodeURIComponent(run.repo_dir));
     if (ticket !== detailRequest) return;
-    out.textContent = JSON.stringify(res, null, 2);
+    renderRunTimeline(run, res);
+    renderQaReports(res);
+    // Keep evidence in its own readable card instead of duplicating its output here.
+    const {qa_reports, ...technical} = res;
+    out.textContent = JSON.stringify(technical, null, 2);
   } catch (e) {
     if (ticket !== detailRequest) return;
+    if (scroll) renderQaReports({});
     out.textContent = ['starting', 'failed'].includes(run.status)
       ? 'No run artifacts are available yet.'
       : 'Could not read run artifacts: ' + e.message;
@@ -1176,30 +1380,26 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         if not err_msg:
             err_msg = (err_text or out_text or f"Process exited with code {rc}").splitlines()[-1][:400]
 
-        # Check if recent_path already has a terminal entry with an error for this run_id
-        already_recorded = False
-        if recent_path.exists():
-            try:
-                items = json.loads(recent_path.read_text(encoding="utf-8"))
-                if isinstance(items, list):
-                    for item in items:
-                        if item.get("run_id") == run_id and item.get("status") == "failed" and item.get("error"):
-                            already_recorded = True
-                            break
-            except Exception:
-                pass
-        if not already_recorded:
+        # Preserve the stage actually reached if a child exits unexpectedly.
+        last = {}
+        try:
+            items = json.loads(recent_path.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                last = next((i for i in items if isinstance(i, dict) and i.get("run_id") == run_id), {})
+        except (OSError, ValueError):
+            pass
+        if not (last.get("status") == "failed" and last.get("error")):
             qwen_team._update_recent_runs(
                 {
                     "run_id": run_id,
                     "repo_dir": str(Path(cwd).resolve()) if cwd else "",
-                    "workspace_dir": str(Path(cwd).resolve()) if cwd else "",
-                    "branch": "",
+                    "workspace_dir": last.get("workspace_dir") or (str(Path(cwd).resolve()) if cwd else ""),
+                    "branch": last.get("branch", ""),
                     "status": "failed",
-                    "stage": "preflight",
+                    "stage": last.get("stage") or "preflight",
                     "task": task[:160],
-                    "pr_url": None,
-                    "verification_status": "",
+                    "pr_url": last.get("pr_url"),
+                    "verification_status": last.get("verification_status", ""),
                     "error": err_msg,
                     "updated_at": qwen_team._utc_now(),
                 },
@@ -1318,20 +1518,17 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": f"Run not found: {run_id}"})
                 return
             detail: dict[str, Any] = {"run_id": run_id, "run_dir": str(run_dir)}
-            for name in ("state.json", "plan.json", "review.json", "codex_result.json"):
-                p = run_dir / name
-                if p.exists():
-                    try:
-                        detail[name[:-5]] = json.loads(p.read_text(encoding="utf-8"))
-                    except Exception:
-                        pass
+            for name in ("state", "plan", "review", "codex_result"):
+                data = _read_run_object(run_dir / f"{name}.json")
+                if data:
+                    detail[name] = data
+            detail["qa_reports"] = _qa_reports(run_dir)
             pr_body = run_dir / "pr_body.md"
             if pr_body.exists():
                 detail["pr_body"] = pr_body.read_text(encoding="utf-8", errors="replace")
             audit = run_dir / "audit.jsonl"
             if audit.exists():
-                lines = audit.read_text(encoding="utf-8", errors="replace").splitlines()[-50:]
-                detail["audit_tail"] = [json.loads(x) for x in lines if x.strip()]
+                detail["audit_tail"] = _audit_tail(audit)
             diffs = sorted(p.name for p in run_dir.glob("*.diff"))
             detail["diffs"] = diffs
             self._send_json(200, detail)

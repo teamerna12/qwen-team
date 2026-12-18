@@ -152,6 +152,11 @@ class TestQwenTeamPipeline(unittest.TestCase):
         self.assertEqual(res["pr_url"], "https://github.com/org/repo/pull/42")
         self.assertTrue(read_only_calls[0])  # Planner exploration is read-only
         self.assertTrue(read_only_calls[-1])  # Reviewer exploration is read-only
+        timeline = json.loads((repo / ".qwen-team" / "runs" / "happy01" / "state.json").read_text(encoding="utf-8"))["timeline"]
+        self.assertEqual([step["stage"] for step in timeline], ["init", "plan", "code_attempt_1", "test_attempt_1", "review", "publish"])
+        self.assertEqual(timeline[2]["model"], "Qwen3.8-Flash-Next")
+        self.assertTrue(all(step.get("ended_at") for step in timeline))
+        self.assertEqual(timeline[-1]["outcome"], "Completed")
 
     def test_code_test_retry_passes_on_attempt_2(self) -> None:
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
@@ -1282,6 +1287,35 @@ class TestWebUISecurity(unittest.TestCase):
         self.assertEqual(self.context_path.read_bytes(), (before[:start] + "98304" + before[end:]).encode("utf-8"))
         code, _ = _no_proxy_request(url, method="POST", headers=headers, body=updated)
         self.assertEqual(code, 409)
+
+    def test_run_details_distinguish_verified_failed_and_missing_qa(self) -> None:
+        rid = "qa-evidence"
+        run_dir = self.tmp / ".qwen-team" / "runs" / rid
+        run_dir.mkdir(parents=True)
+        qwen_team.atomic_write_json(run_dir / "state.json", {"timeline": [{"stage": "test_attempt_10", "model": "Actual QA model"}]})
+        qwen_team.atomic_write_json(run_dir / "test_report_attempt_2.json", {
+            "passed": False, "verification_status": "failed", "error_output": "Expected 42, got 41",
+            "test_evidence": {"tests_executed": 3, "runner_detected": "unittest"},
+        })
+        qwen_team.atomic_write_json(run_dir / "test_report_attempt_10.json", {
+            "passed": True, "verification_status": "verified", "tests_executed": 4, "model": "Actual QA model",
+        })
+        qwen_team.atomic_write_json(run_dir / "codex_result.json", {
+            "validation_passed": True, "verification_status": "verified", "tests_executed": 0,
+        })
+        (run_dir / "audit.jsonl").write_text('{"event":"valid"}\n{"event":', encoding="utf-8")
+        url = f"{self.base}/api/runs/{rid}?cwd={urllib.parse.quote(str(self.tmp))}"
+        self.assertEqual(_no_proxy_request(url)[0], 403)
+        code, payload = _no_proxy_request(url, headers={"X-Qwen-Token": self.token})
+        self.assertEqual(code, 200)
+        data = json.loads(payload)
+        self.assertEqual(data["state"]["timeline"][0]["model"], "Actual QA model")
+        self.assertEqual(data["audit_tail"], [{"event": "valid"}])
+        after, passed, failed = data["qa_reports"]
+        self.assertEqual(after["status"], "unverified")
+        self.assertEqual((passed["label"], passed["status"], passed["verified_count"]), ("QA attempt 10", "verified", 4))
+        self.assertEqual((failed["status"], failed["verified_count"], failed["observed_count"]), ("failed", 0, 3))
+        self.assertIn("Expected 42", failed["output"])
 
     def test_ui_keeps_safety_controls_outside_settings(self) -> None:
         code, html = _no_proxy_request(f"{self.base}/")

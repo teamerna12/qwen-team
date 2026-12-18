@@ -1028,6 +1028,7 @@ class RunContext:
     stop_latch_path: Path = STOP_LATCH_PATH
     state: dict[str, Any] = dataclasses.field(default_factory=dict)
     started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
+    stage_runtime: dict[str, str] = dataclasses.field(default_factory=dict, init=False)
 
     def audit(self, event: dict[str, Any]) -> None:
         rec = {"timestamp": _utc_now(), "run_id": self.run_id, **event}
@@ -1035,8 +1036,33 @@ class RunContext:
         with (self.run_dir / "audit.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+    def stage_model(self, alias: str) -> None:
+        """Record the runtime model after preparation, not the requested default."""
+        self.stage_runtime = {"phase": "running", "model": alias}
+        self.save_state()
+
+    def _record_stage(self, now: str) -> dict[str, Any]:
+        history = self.state.setdefault("timeline", [])
+        previous = history[-1] if history else {}
+        stage = self.state.get("stage", "init")
+        status = self.state.get("status", "running")
+        if status in {"starting", "running"}:
+            if previous.get("stage") != stage or previous.get("ended_at"):
+                if previous and not previous.get("ended_at"):
+                    previous.update(ended_at=now, outcome="Finished")
+                self.stage_runtime = {}
+                previous = {"stage": stage, "started_at": now}
+                history.append(previous)
+                del history[:-80]
+            previous.update(self.stage_runtime)
+        elif previous and not previous.get("ended_at"):
+            previous.update(ended_at=now, outcome=status.capitalize())
+        return previous
+
     def save_state(self) -> None:
-        self.state["updated_at"] = _utc_now()
+        now = _utc_now()
+        current = self._record_stage(now)
+        self.state["updated_at"] = now
         atomic_write_json(self.run_dir / "state.json", self.state)
         _update_recent_runs(
             {
@@ -1056,7 +1082,9 @@ class RunContext:
                     or self.state.get("stop_reason")
                     or ""
                 ),
-                "updated_at": self.state["updated_at"],
+                "updated_at": now,
+                "stage_model": current.get("model"),
+                "stage_phase": current.get("phase"),
             }
         )
 
@@ -1305,6 +1333,7 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
     ctx.save_state()
 
     profile, alias = _prewarm_role(ctx, "planner")
+    ctx.stage_model(alias)
     explore = qwen_agent.run_coding_task(
         task=(
             f"Inspect the repository (read-only) to understand files and tests relevant to this task:\n{ctx.task}\n\n"
@@ -1380,6 +1409,7 @@ def stage_code(ctx: RunContext, attempt: int, feedback: str = "", extra_allowed:
                     ctx.audit({"stage": "code", "model": profile, "error": str(exc), "action": "swap_failed"})
                     return {"swap_failed": True, "error": str(exc), "hit_max_iterations": False, "files_changed": []}
 
+    ctx.stage_model(alias)
     plan = ctx.state["plan"]
     allowed = list(dict.fromkeys((plan.get("allowed_files") or []) + (extra_allowed or [])))
     subtasks_txt = "\n".join(f"- {s}" for s in (plan.get("subtasks") or []))
@@ -1437,6 +1467,7 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
             ctx.state["tester_fallback"] = "qwen4"
             alias = _prewarm_profile(ctx, profile)
 
+    ctx.stage_model(alias)
     plan = ctx.state["plan"]
     val_cmd = plan.get("validation_command") or ""
     test_globs = ctx.policy.get("test_file_globs") or DEFAULT_POLICY["test_file_globs"]
@@ -1577,6 +1608,7 @@ def stage_triage(ctx: RunContext, failure_context: str) -> dict[str, Any]:
     ctx.save_state()
 
     profile, alias = _prewarm_role(ctx, "planner")
+    ctx.stage_model(alias)
     explore = qwen_agent.run_coding_task(
         task=f"Read-only triage inspection for failed coding attempts:\n{failure_context[:4000]}",
         workspace_dir=str(ctx.workspace_dir),
@@ -1720,6 +1752,7 @@ def stage_codex_escalate(
     }
     handoff_prompt = handoff_path.read_text(encoding="utf-8")
     codex_timeout = int(ctx.policy["escalation_policy"].get("codex_timeout_seconds", 900))
+    ctx.stage_model(eff_codex_model or "Codex configured default")
     res = qwen_agent._run_process_tree(
         cmd,
         cwd=ctx.workspace_dir,
@@ -1833,6 +1866,7 @@ def stage_review(ctx: RunContext, post_codex: bool = False) -> dict[str, Any]:
     ctx.save_state()
 
     profile, alias = _prewarm_role(ctx, "reviewer")
+    ctx.stage_model(alias)
     full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
     explore = qwen_agent.run_coding_task(
         task=f"Read-only code review of changes for task:\n{ctx.task}\nInspect modified files and call done.",
