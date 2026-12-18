@@ -22,6 +22,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -33,6 +34,95 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen_agent  # noqa: E402
 import qwen_team  # noqa: E402
+
+
+LLAMA_SWAP_CONFIG = qwen_team.ROOT_DIR / "llama-swap.yaml"
+MIN_MODEL_CONTEXT = 4096
+MAX_MODEL_CONTEXT = 262144
+
+
+def _context_slots(config: str) -> dict[str, tuple[int, int]]:
+    """Locate the one context argument in each known model's folded command."""
+    root = re.search(r"(?m)^models:[ \t]*(?:#[^\r\n]*)?\r?$", config)
+    if not root:
+        raise ValueError("Unsupported llama-swap format: expected a models section")
+    rest = config[root.end():]
+    next_root = re.search(r"(?m)^\w[\w-]*:", rest)
+    models = rest[:next_root.start()] if next_root else rest
+    stanzas = list(re.finditer(r'(?m)^  (?:"([^"\r\n]+)"|([A-Za-z0-9._-]+)):[ \t]*(?:#[^\r\n]*)?\r?$', models))
+    slots = {}
+    for profile, data in qwen_agent.MODEL_PROFILES.items():
+        matches = [i for i, match in enumerate(stanzas) if (match.group(1) or match.group(2)) == data["alias"]]
+        if len(matches) != 1:
+            raise ValueError(f"Could not identify a unique config block for {data['alias']}")
+        i = matches[0]
+        block_start = stanzas[i].end()
+        block_end = stanzas[i+1].start() if i+1 < len(stanzas) else len(models)
+        block = models[block_start:block_end]
+        command = re.search(r"(?m)^    cmd:[ \t]*>[+-]?[ \t]*\r?$", block)
+        if not command:
+            raise ValueError(f"Unsupported command format for {data['alias']}")
+        body = block[command.end():]
+        next_field = re.search(r"(?m)^    \S", body)
+        if next_field:
+            body = body[:next_field.start()]
+        opts = re.findall(r"(?<!\S)(?:-c|--ctx-size)(?=[=\s])", body)
+        values = list(re.finditer(r"(?m)^      (?:-c|--ctx-size)[ \t]+(\d+)[ \t]*(?:#[^\r\n]*)?\r?$", body))
+        if len(opts) != 1 or len(values) != 1:
+            raise ValueError(f"Expected one context setting on its own line for {data['alias']}")
+        offset = root.end() + block_start + command.end()
+        a, b = values[0].span(1)
+        slots[profile] = (offset + a, offset + b)
+    return slots
+
+
+def _context_config(path: Path) -> tuple[bytes, dict[str, Any]]:
+    raw = path.read_bytes()
+    config = raw.decode("utf-8")
+    slots = _context_slots(config)
+    return raw, {
+        "revision": hashlib.sha256(raw).hexdigest(),
+        "values": {key: int(config[a:b]) for key, (a, b) in slots.items()},
+    }
+
+
+def _validate_swap_config(path: Path) -> None:
+    binary = qwen_team.ROOT_DIR / "bin" / "llama-swap.exe"
+    if not binary.is_file():
+        raise OSError("llama-swap config validator is not installed")
+    result = subprocess.run(
+        [str(binary), "-config", str(path), "-validate"],
+        cwd=path.parent,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=10, check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError("llama-swap rejected the new config; no changes were saved")
+
+
+def _save_context_config(path: Path, original: bytes, overrides: Any) -> None:
+    if not isinstance(overrides, dict) or not overrides or any(k not in qwen_agent.MODEL_PROFILES for k in overrides):
+        raise ValueError("Select one or more known local Qwen models")
+    for value in overrides.values():
+        if type(value) is not int or not MIN_MODEL_CONTEXT <= value <= MAX_MODEL_CONTEXT:
+            raise ValueError(f"Context must be a whole number from {MIN_MODEL_CONTEXT} to {MAX_MODEL_CONTEXT} tokens")
+    updated = original.decode("utf-8")
+    slots = _context_slots(updated)
+    for key in sorted(overrides, key=lambda key: slots[key][0], reverse=True):
+        a, b = slots[key]
+        updated = updated[:a] + str(overrides[key]) + updated[b:]
+    if updated.encode("utf-8") == original:
+        return
+    with tempfile.NamedTemporaryFile(mode="wb", prefix=".qwen-context-", suffix=".yaml", dir=path.parent, delete=False) as output:
+        tmp = Path(output.name)
+        output.write(updated.encode("utf-8"))
+    try:
+        _validate_swap_config(tmp)
+        if path.read_bytes() != original:
+            raise ValueError("The config changed while saving. Reopen Settings and try again.")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 DASHBOARD_HTML = """<!doctype html>
@@ -125,6 +215,10 @@ DASHBOARD_HTML = """<!doctype html>
   .settings-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:24px; }
   .settings-column { min-width:0; }
   .settings-column fieldset { min-width:0; }
+  #contextSettings { margin:8px 0 0; padding:9px; border:1px solid var(--border); border-radius:8px; }
+  #contextSettings summary { cursor:pointer; font-weight:620; }
+  .context-fields { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+  @media (max-width:400px) { .context-fields { grid-template-columns:minmax(0,1fr); } }
   #sandboxForm .row input { flex:1 1 170px; width:auto; }
   #sandboxForm .row button { white-space:nowrap; }
   @media (max-width:730px) {
@@ -253,6 +347,19 @@ DASHBOARD_HTML = """<!doctype html>
         Models switch when each role starts. Choosing one does not load it now.
       </div>
     </fieldset>
+      <details id="contextSettings">
+        <summary>Context per model</summary>
+        <p class="hint">Requested window in tokens. Applies next time llama-swap starts, not to an already loaded server. The actual value can be lower.</p>
+        <form id="contextForm">
+          <div class="context-fields">
+            <div><label for="contextQwen4">Qwen4 35B</label><input id="contextQwen4" type="number" min="4096" max="262144" step="1" required disabled></div>
+            <div><label for="contextFlash">Flash-Next</label><input id="contextFlash" type="number" min="4096" max="262144" step="1" required disabled></div>
+            <div><label for="context27b">Qwen 27B</label><input id="context27b" type="number" min="4096" max="262144" step="1" required disabled></div>
+          </div>
+          <div class="row"><button id="saveContexts" class="secondary" type="submit" disabled>Save context</button></div>
+          <p id="contextMsg" class="message" role="status"></p>
+        </form>
+      </details>
     </section>
     <section class="settings-group">
       <h3>Cloud Codex &amp; publishing</h3>
@@ -516,6 +623,50 @@ async function runDoctor() {
     out.textContent = JSON.stringify(res, null, 2);
   } catch (e) { out.textContent = 'Error: ' + e.message; }
 }
+const contextInputs = {'qwen4':'contextQwen4', 'qwen3.8-flash-next':'contextFlash', 'qwen3.8-27b':'context27b'};
+let contextRevision = null;
+let contextSnapshot = {};
+const contextMsg = document.getElementById('contextMsg');
+const contextSave = document.getElementById('saveContexts');
+function setContextBusy(busy) {
+  for (const id of Object.values(contextInputs)) document.getElementById(id).disabled = busy;
+  contextSave.disabled = busy;
+}
+function fillContexts(data) {
+  contextRevision = data.revision;
+  contextSnapshot = data.values;
+  for (const [profile,id] of Object.entries(contextInputs)) document.getElementById(id).value = data.values[profile];
+}
+document.getElementById('contextSettings').addEventListener('toggle', async event => {
+  if (!event.currentTarget.open || contextRevision !== null || contextSave.dataset.loading) return;
+  contextSave.dataset.loading = 'true';
+  setContextBusy(true);
+  contextMsg.textContent = 'Reading llama-swap config...';
+  try {
+    fillContexts(await api('GET', '/api/qwen-contexts'));
+    contextMsg.textContent = '';
+    setContextBusy(false);
+  } catch(e) { contextMsg.textContent = 'Error: ' + e.message; }
+  finally { delete contextSave.dataset.loading; }
+});
+document.getElementById('contextForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (contextSave.disabled || !contextRevision) return;
+  const values = {};
+  for (const [profile,id] of Object.entries(contextInputs)) {
+    const value = document.getElementById(id).valueAsNumber;
+    if (value !== contextSnapshot[profile]) values[profile] = value;
+  }
+  if (!Object.keys(values).length) { contextMsg.textContent = 'No changes to save.'; return; }
+  setContextBusy(true);
+  try {
+    fillContexts(await api('POST', '/api/qwen-contexts', {revision:contextRevision,values}));
+    contextMsg.textContent = 'Saved for the next llama-swap start. Running models were not restarted.';
+  } catch(e) {
+    contextRevision = null;
+    contextMsg.textContent = 'Error: ' + e.message + ' Reopen Context to refresh.';
+  } finally { setContextBusy(contextRevision === null); }
+});
 const localRoles = { planner: 'qwenPlanner', coder: 'qwenCoder', tester: 'qwenTester', reviewer: 'qwenReviewer' };
 async function loadQwenModels() {
   try {
@@ -648,6 +799,7 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         stop_latch_path: Path = qwen_team.STOP_LATCH_PATH,
         recent_runs_path: Path = qwen_team.RECENT_RUNS_PATH,
         policy_path: Path = qwen_team.POLICY_PATH,
+        context_path: Path = LLAMA_SWAP_CONFIG,
     ):
         self.bound_host = server_address[0]
         self.ui_token = ui_token
@@ -656,6 +808,7 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         self.stop_latch_path = stop_latch_path
         self.recent_runs_path = recent_runs_path
         self.policy_path = policy_path
+        self.context_path = context_path
         self.launch_lock = threading.Lock()
         self.policy_lock = threading.Lock()
         self.active_proc: subprocess.Popen[Any] | None = None
@@ -874,6 +1027,15 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             self._send_html(200, html)
             return
 
+        if parsed.path == "/api/qwen-contexts":
+            try:
+                _, result = _context_config(self.server.context_path)
+            except (OSError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc) if isinstance(exc, ValueError) else "Cannot read llama-swap config"})
+                return
+            self._send_json(200, result)
+            return
+
         if parsed.path == "/api/qwen-models":
             self._send_json(200, {
                 "defaults": {
@@ -1014,6 +1176,24 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     self._send_json(500, {"error": "Could not write the local sandbox policy"})
                     return
             self._send_json(200, {"sandbox": sbx})
+            return
+
+        if parsed.path == "/api/qwen-contexts":
+            with self.server.policy_lock:
+                try:
+                    raw, current = _context_config(self.server.context_path)
+                    if body.get("revision") != current["revision"]:
+                        self._send_json(409, {"error": "Settings are out of date; no changes were saved"})
+                        return
+                    _save_context_config(self.server.context_path, raw, body.get("values"))
+                    _, result = _context_config(self.server.context_path)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except (OSError, subprocess.TimeoutExpired):
+                    self._send_json(500, {"error": "Could not validate or save llama-swap config"})
+                    return
+            self._send_json(200, result)
             return
 
         if parsed.path == "/api/doctor":
@@ -1189,6 +1369,7 @@ def create_server(
     stop_latch_path: Path = qwen_team.STOP_LATCH_PATH,
     recent_runs_path: Path = qwen_team.RECENT_RUNS_PATH,
     policy_path: Path = qwen_team.POLICY_PATH,
+    context_path: Path = LLAMA_SWAP_CONFIG,
 ) -> QwenTeamUIServer:
     ui_token = token or secrets.token_hex(32)
     return QwenTeamUIServer(
@@ -1199,6 +1380,7 @@ def create_server(
         stop_latch_path=stop_latch_path,
         recent_runs_path=recent_runs_path,
         policy_path=policy_path,
+        context_path=context_path,
     )
 
 

@@ -67,6 +67,8 @@
 
 **Dashboard layout:** Start a task from the center composer. Search and inspect previous runs from the sidebar. Open **Settings** (gear) for the repository path, per-role models, sandbox, Preflight Doctor, and Cloud Codex/GitHub options. **Emergency STOP** stays at the top, outside Settings.
 
+In **Settings → Context per model**, enter the requested token windows for the installed llama-swap profiles. **Save context** changes only the selected values in the launcher config after it validates the file; it does not restart llama-swap, change standalone launchers, or verify that the GPU can fit the values. The next llama-swap start reads the saved settings. If a model does not start or its measured slot is smaller, reduce the setting.
+
 ### ส่วนที่ 1: แถบด้านบน (ปุ่มเบรกฉุกเฉิน)
 - ป้าย **`STOP: OFF`** (สีเขียว) = ระบบพร้อมทำงานปกติ
 - ปุ่มสีแดง **`Emergency STOP`** = กดเมื่ออยากสั่งหยุด AI ทันที (AI จะหยุดเมื่อจบขั้นตอนย่อยที่กำลังทำอยู่)

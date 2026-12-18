@@ -1224,6 +1224,8 @@ class TestWebUISecurity(unittest.TestCase):
         self.stop_path = self.tmp / "STOP"
         self.recent_path = self.tmp / ".recent.json"
         self.policy_path = self.tmp / "policy.json"
+        self.context_path = self.tmp / "llama-swap.yaml"
+        self.context_path.write_bytes(qwen_team_ui.LLAMA_SWAP_CONFIG.read_bytes())
         self.token = "test-secret-token-123456"
         self.srv = qwen_team_ui.create_server(
             host="127.0.0.1",
@@ -1233,6 +1235,7 @@ class TestWebUISecurity(unittest.TestCase):
             stop_latch_path=self.stop_path,
             recent_runs_path=self.recent_path,
             policy_path=self.policy_path,
+            context_path=self.context_path,
         )
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
@@ -1244,6 +1247,41 @@ class TestWebUISecurity(unittest.TestCase):
         self.srv.server_close()
         self.thread.join(timeout=3)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_context_settings_write_only_the_selected_profile_and_validate(self) -> None:
+        url = f"{self.base}/api/qwen-contexts"
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        original = self.context_path.read_bytes()
+        code, body = _no_proxy_request(url)
+        self.assertEqual(code, 200)
+        config = json.loads(body)
+        self.assertIn("qwen3.8-flash-next", config["values"])
+        updated = {"revision": config["revision"], "values": {"qwen3.8-flash-next": 98_304}}
+        code, _ = _no_proxy_request(url, method="POST", body=updated)
+        self.assertEqual(code, 403)
+        invalid = {"revision": config["revision"], "values": {"qwen3.8-flash-next": True}}
+        code, _ = _no_proxy_request(url, method="POST", headers=headers, body=invalid)
+        self.assertEqual(code, 400)
+        with mock.patch.object(qwen_team_ui, "_validate_swap_config", side_effect=ValueError("Rejected")):
+            code, _ = _no_proxy_request(url, method="POST", headers=headers, body=updated)
+        self.assertEqual(code, 400)
+        self.assertEqual(self.context_path.read_bytes(), original)
+
+        def check_candidate(path: Path) -> None:
+            self.assertNotEqual(path, self.context_path)
+            self.assertEqual(self.context_path.read_bytes(), original)
+            self.assertEqual(qwen_team_ui._context_config(path)[1]["values"]["qwen3.8-flash-next"], 98_304)
+
+        with mock.patch.object(qwen_team_ui, "_validate_swap_config", side_effect=check_candidate) as validate:
+            code, body = _no_proxy_request(url, method="POST", headers=headers, body=updated)
+            validate.assert_called_once()
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["values"], {**config["values"], "qwen3.8-flash-next": 98_304})
+        start, end = qwen_team_ui._context_slots(original.decode("utf-8"))["qwen3.8-flash-next"]
+        before = original.decode("utf-8")
+        self.assertEqual(self.context_path.read_bytes(), (before[:start] + "98304" + before[end:]).encode("utf-8"))
+        code, _ = _no_proxy_request(url, method="POST", headers=headers, body=updated)
+        self.assertEqual(code, 409)
 
     def test_ui_keeps_safety_controls_outside_settings(self) -> None:
         code, html = _no_proxy_request(f"{self.base}/")
