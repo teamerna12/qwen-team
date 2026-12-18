@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen_agent  # noqa: E402
+import qwen_job_queue  # noqa: E402
 import qwen_team  # noqa: E402
 import qwen_run_changes  # noqa: E402
 import qwen_integrations  # noqa: E402
@@ -312,6 +314,13 @@ DASHBOARD_HTML = """<!doctype html>
   .brand-name { display:flex; align-items:center; gap:10px; min-width:0; }
   .panel-close { display:inline-flex; align-items:center; justify-content:center; padding:6px; }
   .topbar-leading { display:flex; gap:7px; align-items:center; }
+  .queue-panel { margin:20px 8px 6px; }
+  .queue-panel summary { cursor:pointer; font-weight:650; }
+  .queue-panel .hint { margin:5px 0; }
+  .queue-job { padding:7px 0; border-top:1px solid var(--border); overflow-wrap:anywhere; }
+  .queue-job .row { margin-top:3px; gap:3px; }
+  .queue-job button, .queue-control { padding:4px 6px; font-size:11px; }
+  .queue-composer { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:5px; }
   .pane-resize { position:absolute; z-index:1; top:0; bottom:0; width:10px; cursor:col-resize; touch-action:none; border-radius:3px; }
   .pane-resize::after { content:""; position:absolute; top:50%; left:50%; width:3px; height:38px; border-radius:4px; background:#aaa; transform:translate(-50%,-50%); }
   .pane-resize:hover, .pane-resize:focus-visible, .pane-resize.is-dragging { background:#ddd; }
@@ -512,6 +521,14 @@ DASHBOARD_HTML = """<!doctype html>
     </nav>
     <div class="history-head" id="historyTitle">Recent runs</div>
     <div id="runsBody" class="history" aria-labelledby="historyTitle"><p class="empty">No runs yet</p></div>
+    <details class="queue-panel" id="queuePanel">
+      <summary id="queueTitle">GPU queue</summary>
+      <p class="hint">Local-only · No cloud, public search, or publishing.</p>
+      <p id="queueState" class="hint">Loading queue…</p>
+      <button id="queueControl" type="button" class="secondary queue-control" disabled>Resume queue</button>
+      <p id="queueMessage" class="message" role="status"></p>
+      <div id="queueList"></div>
+    </details>
   </div>
   <div class="pane-resize" id="resizeSidebar" role="separator" aria-label="Sidebar width" aria-controls="sidebar" aria-orientation="vertical" tabindex="0" title="Drag or use arrow keys to resize. Double-click to reset."></div>
   </aside>
@@ -555,7 +572,10 @@ DASHBOARD_HTML = """<!doctype html>
             <button type="button" class="quiet chip" id="repoChip" onclick="openSettings('cwdInput')">Repository: C:\Qwen</button>
             <button type="button" class="quiet chip" id="sandboxChip" onclick="openSettings('btnSandboxOs')">Sandbox: checking...</button>
           </div>
+          <div class="queue-composer">
+          <button type="button" class="secondary" id="enqueueRun" title="Queue a local-only run without publishing">Enqueue</button>
           <button class="run" id="startRun" type="submit" aria-describedby="startAvailability" disabled>Start run <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 12 13 0m-5-5 5 5-5 5"/></svg></button>
+          </div>
         </div>
       </form>
       <p id="startAvailability" class="message" role="status">Checking dashboard status...</p>
@@ -1534,6 +1554,112 @@ async function loadQwenModels() {
   }
   updateComposerHints();
 }
+const queuePanel = document.getElementById('queuePanel');
+const queueList = document.getElementById('queueList');
+const queueControl = document.getElementById('queueControl');
+const queueMessage = document.getElementById('queueMessage');
+let queuePaused = true;
+let queueRenderKey = '';
+let queuePending = false;
+let queuePollGeneration = 0;
+function showJobQueue(snapshot) {
+  queuePaused = snapshot.paused;
+  const jobs = snapshot.jobs || [];
+  const waiting = jobs.filter(job => job.status === 'queued');
+  document.getElementById('queueTitle').textContent = 'GPU queue' + (waiting.length ? ' (' + waiting.length + ')' : '');
+  document.getElementById('queueState').textContent = queuePaused ? 'Paused until you choose Resume queue.' : 'Running when GPU is free.';
+  queueControl.disabled = queuePending;
+  queueControl.textContent = queuePaused ? 'Resume queue' : 'Pause queue';
+  const key = JSON.stringify(jobs);
+  if (key === queueRenderKey) return;
+  queueRenderKey = key;
+  queueList.replaceChildren();
+  for (const job of jobs) {
+    const card = document.createElement('div');
+    card.className = 'queue-job';
+    const title = document.createElement('div');
+    title.textContent = job.task;
+    const status = document.createElement('p');
+    status.className = 'hint';
+    status.textContent = {queued:'Waiting', claimed:'Starting or running', interrupted:'Interrupted — not retried'}[job.status] || '';
+    const actions = document.createElement('div');
+    actions.className = 'row';
+    const index = waiting.findIndex(item => item.id === job.id);
+    for (const [action, label, disabled] of [
+      ['up','Move up',index <= 0],
+      ['down','Move down',index < 0 || index === waiting.length - 1],
+      ['cancel',job.status === 'interrupted' ? 'Dismiss' : 'Cancel',job.status === 'claimed'],
+    ]) {
+      if (job.status !== 'queued' && action !== 'cancel') continue;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'secondary';
+      button.textContent = label;
+      button.setAttribute('aria-label',label + ' ' + job.task);
+      button.disabled = disabled;
+      button.addEventListener('click', () => changeJobQueue({action,id:job.id}));
+      actions.appendChild(button);
+    }
+    card.append(title, status, actions);
+    queueList.appendChild(card);
+  }
+}
+async function refreshJobQueue() {
+  if (queuePending) return;
+  const generation = ++queuePollGeneration;
+  try {
+    const snapshot = await api('GET','/api/job-queue');
+    if (generation === queuePollGeneration && !queuePending) showJobQueue(snapshot);
+  } catch (error) {
+    if (generation === queuePollGeneration) queueMessage.textContent = error.message;
+  }
+}
+async function changeJobQueue(payload) {
+  if (queuePending) return false;
+  queuePending = true;
+  ++queuePollGeneration;
+  queueControl.disabled = true;
+  queueMessage.textContent = '';
+  try {
+    const result = await api('POST','/api/job-queue',payload);
+    queuePending = false;
+    showJobQueue(result);
+    return true;
+  } catch (error) {
+    queueMessage.textContent = error.message;
+    return false;
+  } finally {
+    queuePending = false;
+    queueControl.disabled = false;
+  }
+}
+queuePanel.addEventListener('toggle', () => { if (queuePanel.open) refreshJobQueue(); });
+queueControl.addEventListener('click', () => changeJobQueue({action:queuePaused ? 'resume' : 'pause'}));
+document.getElementById('enqueueRun').addEventListener('click', async () => {
+  const msg = document.getElementById('launchMsg');
+  const task = document.getElementById('taskInput').value.trim();
+  const qwen_models = {}, qwen_fallbacks = {};
+  for (const [role, id] of Object.entries(localRoles)) {
+    const profile = document.getElementById(id).value;
+    const fallback = document.getElementById(id + 'Backup')?.value;
+    if (profile) qwen_models[role] = profile;
+    if (fallback) qwen_fallbacks[role] = fallback;
+  }
+  queuePanel.open = true;
+  const added = await changeJobQueue({
+    action:'enqueue', task, qwen_models, qwen_fallbacks,
+    cwd:document.getElementById('cwdInput').value.trim(),
+    enable_codex:document.getElementById('enableCodexChk').checked,
+    enable_pr:document.getElementById('enablePrChk').checked,
+    public_repo_confirmed:document.getElementById('publicRepoConsent').checked,
+  });
+  submittedRunId = null;
+  msg.className = added ? 'message' : 'message error';
+  msg.textContent = added ? (queuePaused ? 'Added to the paused GPU queue. Choose Resume queue to start.' : 'Added to the GPU queue.') : (queueMessage.textContent || 'Queue operation already in progress.');
+});
+setInterval(refreshJobQueue, 3000);
+refreshJobQueue();
+
 async function launchRun() {
   const cwd = document.getElementById('cwdInput').value.trim();
   const task = document.getElementById('taskInput').value.trim();
@@ -1979,8 +2105,78 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         self.launch_lock = threading.Lock()
         self.policy_lock = threading.Lock()
         self.active_proc: subprocess.Popen[Any] | None = None
+        self.jobs = qwen_job_queue.JobQueue(recent_runs_path.with_suffix(".queue.sqlite3"))
+        self._queue_shutdown = threading.Event()
+        self._queue_worker: threading.Thread | None = None
         self._vram_cache: tuple[float, dict[str, Any]] = (0.0, {})
         super().__init__(server_address, QwenTeamUIHandler)
+
+    def server_close(self) -> None:
+        self._queue_shutdown.set()
+        super().server_close()
+        if self._queue_worker is not None:
+            self._queue_worker.join(timeout=2)
+
+    def ensure_job_queue_locked(self) -> None:
+        if self.jobs.initialized:
+            return
+        def owner_alive(pid: int | None, started: float | None) -> bool:
+            if pid is None:
+                return False
+            current = qwen_agent.get_process_create_time(pid)
+            return current is not None and (started is None or (current == started or current == -1))
+        self.jobs.initialize(owner_alive)
+        self._queue_worker = threading.Thread(target=self._dispatch_jobs, name="qwen-dashboard-queue", daemon=True)
+        self._queue_worker.start()
+
+    def _dispatch_jobs(self) -> None:
+        while not self._queue_shutdown.wait(1):
+            try:
+                with self.launch_lock:
+                    if self.stop_latch_path.exists():
+                        if not self.jobs.snapshot()["paused"]:
+                            self.jobs.pause()
+                        continue
+                    if self.active_proc is not None and self.active_proc.poll() is None:
+                        continue
+                    if qwen_agent.inspect_gpu_lock(self.lock_path).get("locked"):
+                        continue
+                    claim = self.jobs.claim(os.getpid(), qwen_agent.get_process_create_time(os.getpid()))
+                    if claim is None:
+                        continue
+                    ident, entry = claim
+                    try:
+                        self._spawn_queued_job(ident, entry)
+                    except (OSError, ValueError, RuntimeError):
+                        self.jobs.finish(ident, launched=False)
+            except sqlite3.Error:
+                # Never launch without a persisted claim; retry only the poll.
+                continue
+
+    def _spawn_queued_job(self, ident: str, entry: dict[str, Any]) -> None:
+        entry = _queue_run_settings(entry, trusted=True)
+        # Hold the persistent claim until the child exits, including its preflight window.
+        rid = qwen_team.validate_run_id("queue-" + ident)
+        cwd, task = entry["cwd"], entry["task"]
+        cmd = [qwen_team.resolve_python_exe(), str(Path(__file__).resolve().parent / "qwen_team.py"),
+               "run", "--run-id", rid, "--prompt=" + task, "--cwd=" + cwd, "--local-only", "--no-pr"]
+        if entry["qwen_models"]:
+            cmd += ["--qwen-models", json.dumps(entry["qwen_models"], separators=(",", ":"))]
+        if entry["qwen_fallbacks"]:
+            cmd += ["--qwen-fallbacks", json.dumps(entry["qwen_fallbacks"], separators=(",", ":"))]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, env=_pipeline_environment())
+        self.active_proc = proc
+        def watch() -> None:
+            try:
+                QwenTeamUIHandler._watch_launched_run(proc, rid, cwd, task, self.recent_runs_path)
+            finally:
+                try:
+                    self.jobs.finish(ident, launched=True)
+                except sqlite3.Error:
+                    # If the claim cannot be cleared, leave it in place rather than risk a replay.
+                    pass
+        threading.Thread(target=watch, daemon=True).start()
 
     def get_cached_vram(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -1990,6 +2186,28 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         fresh = qwen_agent._query_gpu_vram()
         self._vram_cache = (now, fresh)
         return fresh
+
+
+def _queue_run_settings(body: dict[str, Any], *, trusted: bool = False) -> dict[str, Any]:
+    cwd, task = body.get("cwd"), body.get("task")
+    if not isinstance(cwd, str) or not 1 <= len(cwd.strip()) <= 500 or qwen_agent.is_unc_path(cwd):
+        raise ValueError("Enter a valid local repository path.")
+    if not isinstance(task, str) or not 1 <= len(task.strip()) <= 4000 or "\x00" in task:
+        raise ValueError("Enter a task of 1–4,000 characters.")
+    if not trusted and any(body.get(k) for k in ("enable_codex", "enable_pr", "start_codex", "public_repo_confirmed", "public_repo_query", "no_worktree")):
+        raise ValueError("Queued runs are local only. Turn off Cloud Codex, GitHub publishing and public search before queueing.")
+    root = Path(cwd).resolve()
+    if not root.is_dir() or qwen_agent.is_unc_path(str(root)):
+        raise ValueError("Enter a valid local repository path.")
+    routing_validator = getattr(qwen_team, "validate_qwen_routing", None)
+    if routing_validator is not None:
+        models, fallbacks = routing_validator(body.get("qwen_models"), body.get("qwen_fallbacks"), require_installed=True)
+    else:
+        models = qwen_team.validate_qwen_models(body.get("qwen_models"), require_installed=True)
+        fallbacks = {}
+        if body.get("qwen_fallbacks"):
+            raise ValueError("Backup model options are not installed.")
+    return {"cwd": str(root), "task": task.strip(), "qwen_models": models, "qwen_fallbacks": fallbacks}
 
 
 def _pipeline_environment() -> dict[str, str]:
@@ -2110,8 +2328,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
 
         return (not enable_codex), (not enable_pr)
 
+    @staticmethod
     def _watch_launched_run(
-        self,
         proc: subprocess.Popen[Any],
         run_id: str,
         cwd: str,
@@ -2212,6 +2430,20 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 "__CODEX_MODEL_OPTIONS__", model_opts
             )
             self._send_html(200, html)
+            return
+
+        if parsed.path == "/api/job-queue":
+            if not self._has_valid_token():
+                self._send_json(403, {"error": "Invalid or missing X-Qwen-Token"})
+                return
+            try:
+                with self.server.launch_lock:
+                    self.server.ensure_job_queue_locked()
+                    result = self.server.jobs.snapshot()
+            except sqlite3.Error:
+                self._send_json(503, {"error": "The local queue could not be read."})
+                return
+            self._send_json(200, result)
             return
 
         if parsed.path == "/api/tools/catalog":
@@ -2383,8 +2615,48 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             self._send_json(200, result)
             return
 
+        if parsed.path == "/api/job-queue":
+            if self.server.bound_host not in ("127.0.0.1", "localhost", "::1"):
+                self._send_json(403, {"error": "Queue changes are only available from the local dashboard."})
+                return
+            try:
+                with self.server.launch_lock:
+                    self.server.ensure_job_queue_locked()
+                    action = body.get("action")
+                    if action == "enqueue":
+                        self.server.jobs.enqueue(_queue_run_settings(body))
+                    elif action == "pause":
+                        self.server.jobs.pause()
+                    elif action == "resume":
+                        if self.server.stop_latch_path.exists():
+                            self._send_json(423, {"error": "Clear Emergency STOP before resuming queued work."})
+                            return
+                        self.server.jobs.pause(False)
+                    elif action in ("cancel", "up", "down"):
+                        ident = body.get("id")
+                        if not isinstance(ident, str) or not re.fullmatch(r"[a-f0-9]{32}", ident):
+                            raise ValueError("Invalid queued job.")
+                        self.server.jobs.mutate(ident, action)
+                    else:
+                        raise ValueError("Unknown queue action.")
+                    result = self.server.jobs.snapshot()
+            except (OSError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except sqlite3.Error:
+                self._send_json(503, {"error": "The local queue could not be changed."})
+                return
+            self._send_json(200, result)
+            return
+
         if parsed.path == "/api/stop":
             with self.server.launch_lock:
+                if self.server.jobs.initialized:
+                    try:
+                        self.server.jobs.pause()
+                    except sqlite3.Error:
+                        # STOP must still latch if the queue database is unavailable.
+                        pass
                 qwen_team.atomic_write_text(self.server.stop_latch_path, f"STOP set via UI at {qwen_team._utc_now()}\n")
             self._send_json(200, {"stop_latch": True})
             return
@@ -2661,8 +2933,10 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/stop":
             try:
                 with self.server.launch_lock:
+                    if self.server.jobs.initialized:
+                        self.server.jobs.pause()
                     self.server.stop_latch_path.unlink(missing_ok=True)
-            except OSError as exc:
+            except (OSError, sqlite3.Error) as exc:
                 self._send_json(500, {"error": f"Could not clear Emergency STOP: {exc}"})
                 return
             self._send_json(200, {"stop_latch": False})
