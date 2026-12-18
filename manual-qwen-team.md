@@ -78,6 +78,8 @@
 - กด **`Run Preflight Doctor`** ก่อนเริ่มงาน เพื่อตรวจ VRAM, โมเดล, Git และ Sandbox (ถ้าได้ `"ok": false` ให้ดู `errors` และแก้ก่อนเริ่มงาน)
 
 ### ส่วนที่ 3: กล่อง `Launch New Run` (ช่องสั่งงาน AI)
+
+**Local Qwen models**: Pick a local model separately for Planner (also Triage), Coder, Tester, and Reviewer. Default keeps the existing routing and fallback. Explicit choices apply only to the new run, are retained on resume, and pause the run if the selected model cannot start instead of switching models silently. Changing a selection does not load a model or enable Cloud Codex.
 กรอกแค่ 2 ช่องหลัก แล้วกดปุ่ม:
 1. **`Repository Path`**: ใส่ที่อยู่โฟลเดอร์โปรเจกต์ที่ต้องการให้ AI แก้ (ต้องเป็นโฟลเดอร์ Git บนเครื่องนี้ เช่น `C:\Projects\my-app` — ห้ามใส่ path เครือข่าย `\\server\...`)
 2. **`Task Prompt`**: พิมพ์คำสั่งงานที่อยากให้ทำ (ภาษาไทยหรืออังกฤษก็ได้)

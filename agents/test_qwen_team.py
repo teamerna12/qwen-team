@@ -1166,6 +1166,57 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
         self.assertEqual(qwen_agent.parse_test_execution_evidence("test result: ok. 4 passed; 0 failed;", 0, "cargo test")["tests_executed"], 4)
 
 
+class TestLocalQwenRoleOverrides(unittest.TestCase):
+    def test_validation_requires_known_roles_and_model_profiles(self) -> None:
+        self.assertEqual(qwen_team.validate_qwen_models(None), {})
+        chosen = {"coder": "qwen3.8-27b", "reviewer": "qwen4"}
+        self.assertEqual(qwen_team.validate_qwen_models(chosen), chosen)
+        for bad in ([], "qwen4", {"unknown": "qwen4"}, {"coder": "auto"}, {"coder": []}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                qwen_team.validate_qwen_models(bad)
+        with mock.patch.object(qwen_agent, "is_profile_installed", return_value=False):
+            with self.assertRaisesRegex(ValueError, "missing or incomplete"):
+                qwen_team.validate_qwen_models(chosen, require_installed=True)
+
+    def test_backend_calls_selected_profiles_for_all_roles(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, key: qwen_agent.MODEL_PROFILES[key]["alias"]) as prewarm,
+            mock.patch.object(qwen_agent, "run_coding_task", return_value={"summary": "done", "files_changed": []}) as agent,
+            mock.patch.object(qwen_agent, "ask_qwen", side_effect=[
+                {"content": '{"summary":"test", "allowed_files":[]}'},
+                {"content": '{"decision":"APPROVE"}'},
+            ]) as ask,
+            mock.patch.object(qwen_team, "_get_full_diff_and_untracked", return_value=("", [])),
+            mock.patch.object(qwen_team, "_update_recent_runs"),
+        ):
+            path = Path(tmp)
+            chosen = {"planner":"qwen3.8-27b","coder":"qwen4","tester":"qwen4","reviewer":"qwen3.8-27b"}
+            ctx = qwen_team.RunContext(
+                run_id="test", task="test", repo_dir=path, workspace_dir=path, run_dir=path,
+                branch="test", base_ref="main", base_sha="test", use_worktree=False,
+                worktree_gitdir=None, extra_env={}, policy=qwen_team.load_policy(),
+                stop_latch_path=path/"STOP", state={"qwen_models": chosen},
+            )
+            qwen_team.stage_plan(ctx)
+            qwen_team.stage_code(ctx, 1)
+            qwen_team.stage_test(ctx, 1)
+            qwen_team.stage_review(ctx)
+        expected = list(chosen.values())
+        self.assertEqual([c.args[1] for c in prewarm.call_args_list], expected)
+        self.assertEqual([c.kwargs["model_profile"] for c in agent.call_args_list], expected)
+        self.assertEqual([c.kwargs["model_profile"] for c in ask.call_args_list], [expected[0], expected[-1]])
+
+    def test_explicit_choice_pauses_without_silently_falling_back(self) -> None:
+        ctx = mock.Mock()
+        ctx.state = {"qwen_models": {"coder": "qwen3.8-27b"}}
+        with mock.patch.object(qwen_team, "_prewarm_profile", side_effect=RuntimeError("not ready")) as prewarm:
+            with self.assertRaisesRegex(qwen_team.StagePauseError, "Selected coder model"):
+                qwen_team.stage_code(ctx, 1)
+        prewarm.assert_called_once_with(ctx, "qwen3.8-27b")
+        self.assertEqual(ctx.state["status"], "paused")
+
+
 class TestWebUISecurity(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="qwen_ui_test_"))
@@ -1193,6 +1244,44 @@ class TestWebUISecurity(unittest.TestCase):
         self.srv.server_close()
         self.thread.join(timeout=3)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_ui_lists_local_profiles_and_forwards_selected_models(self) -> None:
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        code, html = _no_proxy_request(f"{self.base}/")
+        self.assertEqual(code, 200)
+        for label in ("qwenPlanner", "qwenCoder", "qwenTester", "qwenReviewer"):
+            self.assertIn(f'id="{label}"', html)
+        selection = {"planner": "qwen3.8-27b", "coder": "qwen4"}
+        valid = {"cwd": str(self.tmp), "task": "test", "qwen_models": selection}
+        path = f"{self.base}/api/runs"
+        code, _ = _no_proxy_request(path, method="POST", body=valid)
+        self.assertEqual(code, 403)
+        with mock.patch.object(qwen_agent, "is_profile_installed", side_effect=lambda p: p != "qwen3.8-flash-next"):
+            code, body = _no_proxy_request(f"{self.base}/api/qwen-models")
+            self.assertEqual(code, 200)
+            catalog = json.loads(body)
+            self.assertIn("Flash-Next", catalog["defaults"]["coder"])
+            self.assertEqual([m["id"] for m in catalog["models"] if not m["installed"]], ["qwen3.8-flash-next"])
+            for invalid in ({"coder": "illegal"}, {"coder": "qwen3.8-flash-next"}, ["qwen4"]):
+                code, _ = _no_proxy_request(path, method="POST", headers=headers, body={**valid, "qwen_models": invalid})
+                self.assertEqual(code, 400)
+
+            proc = mock.Mock(pid=404, returncode=0)
+            proc.communicate.return_value = (b"", b"")
+            with (
+                mock.patch.object(self.srv, "launch_lock", threading.Lock()),
+                mock.patch.object(qwen_team_ui.QwenTeamUIHandler, "_is_busy", return_value=False),
+                mock.patch.object(qwen_team, "resolve_python_exe", return_value="python"),
+                mock.patch.object(qwen_team_ui.subprocess, "Popen", return_value=proc) as popen,
+                mock.patch.object(qwen_team_ui.QwenTeamUIHandler, "_watch_launched_run"),
+            ):
+                code, body = _no_proxy_request(path, method="POST", headers=headers, body=valid)
+            self.assertEqual(code, 202)
+            argv=popen.call_args.args[0]
+            self.assertEqual(json.loads(argv[argv.index("--qwen-models")+1]), selection)
+            self.assertIn("--local-only", argv)
+            self.assertIn("--no-pr", argv)
+            self.assertEqual(json.loads(body)["qwen_models"], selection)
 
     def test_ui_status_and_csrf_token_and_unc_guards(self) -> None:
         with (

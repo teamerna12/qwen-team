@@ -57,6 +57,30 @@ RECOMMENDED_CODEX_MODELS: tuple[tuple[str, str], ...] = (
 
 VALIDATION_POLICY_VERSION = 2
 
+QWEN_ROLE_DEFAULTS = {
+    "planner": "qwen4",
+    "coder": "qwen3.8-flash-next",
+    "tester": "qwen3.8-27b",
+    "reviewer": "qwen4",
+}
+
+
+def validate_qwen_models(value: Any, *, require_installed: bool = False) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("qwen_models must be an object keyed by role")
+    models = {}
+    for role, profile in value.items():
+        if role not in QWEN_ROLE_DEFAULTS:
+            raise ValueError("Unknown Qwen role")
+        if not isinstance(profile, str) or profile not in qwen_agent.MODEL_PROFILES:
+            raise ValueError(f"Unknown Qwen model for {role}")
+        if require_installed and not qwen_agent.is_profile_installed(profile):
+            raise ValueError(f"Model files for {role}: {qwen_agent.MODEL_PROFILES[profile]['alias']} are missing or incomplete")
+        models[role] = profile
+    return models
+
 
 DEFAULT_POLICY: dict[str, Any] = {
     "version": 2,
@@ -1077,15 +1101,34 @@ def _prewarm_profile(ctx: RunContext, profile: str) -> str:
     return alias
 
 
+def _role_model(ctx: RunContext, role: str) -> str:
+    return ctx.state.get("qwen_models", {}).get(role, QWEN_ROLE_DEFAULTS[role])
+
+
+def _prewarm_role(ctx: RunContext, role: str) -> tuple[str, str]:
+    profile = _role_model(ctx, role)
+    try:
+        return profile, _prewarm_profile(ctx, profile)
+    except Exception as exc:
+        if role not in ctx.state.get("qwen_models", {}):
+            raise
+        alias = qwen_agent.MODEL_PROFILES[profile]["alias"]
+        ctx.state["status"] = "paused"
+        ctx.state["pause_reason"] = f"Selected {role} model {alias} could not start: {exc}"
+        ctx.save_state()
+        raise StagePauseError(ctx.state["pause_reason"]) from exc
+
+
 def _call_structured_json(
     ctx: RunContext,
     stage_name: str,
     prompt: str,
     system_prompt: str,
-    model_profile: str = "qwen4",
+    model_profile: str,
+    model_alias: str,
 ) -> dict[str, Any]:
     ctx.check_stop_or_budget()
-    alias = _prewarm_profile(ctx, model_profile)
+    alias = model_alias
     try:
         res = qwen_agent.ask_qwen(
             prompt=prompt,
@@ -1261,7 +1304,7 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
     ctx.state["stage"] = "plan"
     ctx.save_state()
 
-    alias = _prewarm_profile(ctx, "qwen4")
+    profile, alias = _prewarm_role(ctx, "planner")
     explore = qwen_agent.run_coding_task(
         task=(
             f"Inspect the repository (read-only) to understand files and tests relevant to this task:\n{ctx.task}\n\n"
@@ -1273,7 +1316,7 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
         base_url=ctx.base_url,
         model=alias,
         auto_start=False,
-        model_profile="qwen4",
+        model_profile=profile,
         read_only=True,
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": "plan", "model": alias, **ev}),
@@ -1297,7 +1340,8 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
         stage_name="plan",
         prompt=plan_prompt,
         system_prompt="You are a senior software architect. Output strictly valid JSON.",
-        model_profile="qwen4",
+        model_profile=profile,
+        model_alias=alias,
     )
     plan.setdefault("subtasks", [])
     plan.setdefault("allowed_files", [])
@@ -1318,20 +1362,23 @@ def stage_code(ctx: RunContext, attempt: int, feedback: str = "", extra_allowed:
     ctx.state["stage"] = f"code_attempt_{attempt}"
     ctx.save_state()
 
-    profile = "qwen3.8-flash-next"
-    try:
-        alias = _prewarm_profile(ctx, profile)
-    except Exception:
-        time.sleep(3.0)
+    if "coder" in ctx.state.get("qwen_models", {}):
+        profile, alias = _prewarm_role(ctx, "coder")
+    else:
+        profile = QWEN_ROLE_DEFAULTS["coder"]
         try:
             alias = _prewarm_profile(ctx, profile)
-        except Exception as exc:
-            if ctx.local_only:
-                profile = "qwen4"
+        except Exception:
+            time.sleep(3.0)
+            try:
                 alias = _prewarm_profile(ctx, profile)
-            else:
-                ctx.audit({"stage": "code", "model": profile, "error": str(exc), "action": "swap_failed"})
-                return {"swap_failed": True, "error": str(exc), "hit_max_iterations": False, "files_changed": []}
+            except Exception as exc:
+                if ctx.local_only:
+                    profile = "qwen4"
+                    alias = _prewarm_profile(ctx, profile)
+                else:
+                    ctx.audit({"stage": "code", "model": profile, "error": str(exc), "action": "swap_failed"})
+                    return {"swap_failed": True, "error": str(exc), "hit_max_iterations": False, "files_changed": []}
 
     plan = ctx.state["plan"]
     allowed = list(dict.fromkeys((plan.get("allowed_files") or []) + (extra_allowed or [])))
@@ -1376,16 +1423,19 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
     ctx.state["stage"] = f"test_attempt_{attempt}"
     ctx.save_state()
 
-    profile = "qwen3.8-27b"
-    if not qwen_agent.is_profile_installed(profile):
-        profile = "qwen4"
-        ctx.state["tester_fallback"] = "qwen4"
-    try:
-        alias = _prewarm_profile(ctx, profile)
-    except Exception:
-        profile = "qwen4"
-        ctx.state["tester_fallback"] = "qwen4"
-        alias = _prewarm_profile(ctx, profile)
+    if "tester" in ctx.state.get("qwen_models", {}):
+        profile, alias = _prewarm_role(ctx, "tester")
+    else:
+        profile = QWEN_ROLE_DEFAULTS["tester"]
+        if not qwen_agent.is_profile_installed(profile):
+            profile = "qwen4"
+            ctx.state["tester_fallback"] = "qwen4"
+        try:
+            alias = _prewarm_profile(ctx, profile)
+        except Exception:
+            profile = "qwen4"
+            ctx.state["tester_fallback"] = "qwen4"
+            alias = _prewarm_profile(ctx, profile)
 
     plan = ctx.state["plan"]
     val_cmd = plan.get("validation_command") or ""
@@ -1526,7 +1576,7 @@ def stage_triage(ctx: RunContext, failure_context: str) -> dict[str, Any]:
     ctx.state["stage"] = f"triage_{triage_idx}"
     ctx.save_state()
 
-    alias = _prewarm_profile(ctx, "qwen4")
+    profile, alias = _prewarm_role(ctx, "planner")
     explore = qwen_agent.run_coding_task(
         task=f"Read-only triage inspection for failed coding attempts:\n{failure_context[:4000]}",
         workspace_dir=str(ctx.workspace_dir),
@@ -1535,7 +1585,7 @@ def stage_triage(ctx: RunContext, failure_context: str) -> dict[str, Any]:
         base_url=ctx.base_url,
         model=alias,
         auto_start=False,
-        model_profile="qwen4",
+        model_profile=profile,
         read_only=True,
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": f"triage_{triage_idx}", "model": alias, **ev}),
@@ -1561,7 +1611,8 @@ def stage_triage(ctx: RunContext, failure_context: str) -> dict[str, Any]:
         stage_name=f"triage_{triage_idx}",
         prompt=triage_prompt,
         system_prompt="You are a principal engineer performing root-cause triage. Return valid JSON only.",
-        model_profile="qwen4",
+        model_profile=profile,
+        model_alias=alias,
     )
 
     # Hardened Confirmation-Bias Guard (enforced in Python, never by LLM)
@@ -1781,7 +1832,7 @@ def stage_review(ctx: RunContext, post_codex: bool = False) -> dict[str, Any]:
     ctx.state["stage"] = stage_label
     ctx.save_state()
 
-    alias = _prewarm_profile(ctx, "qwen4")
+    profile, alias = _prewarm_role(ctx, "reviewer")
     full_diff, _ = _get_full_diff_and_untracked(ctx.workspace_dir, ctx.base_sha)
     explore = qwen_agent.run_coding_task(
         task=f"Read-only code review of changes for task:\n{ctx.task}\nInspect modified files and call done.",
@@ -1791,7 +1842,7 @@ def stage_review(ctx: RunContext, post_codex: bool = False) -> dict[str, Any]:
         base_url=ctx.base_url,
         model=alias,
         auto_start=False,
-        model_profile="qwen4",
+        model_profile=profile,
         read_only=True,
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": stage_label, "model": alias, **ev}),
@@ -1817,7 +1868,8 @@ def stage_review(ctx: RunContext, post_codex: bool = False) -> dict[str, Any]:
         stage_name=stage_label,
         prompt=rev_prompt,
         system_prompt="You are a strict code reviewer. Output valid JSON only.",
-        model_profile="qwen4",
+        model_profile=profile,
+        model_alias=alias,
     )
     atomic_write_json(ctx.run_dir / "review.json", review)
     pr_body = review.get("pr_body") or f"## Summary\n\n{review.get('summary') or ctx.task}\n"
@@ -2266,10 +2318,12 @@ def run_pipeline(
     stop_latch_path: Path = STOP_LATCH_PATH,
     codex_model: str | None = None,
     codex_reasoning_effort: str | None = None,
+    qwen_models: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if qwen_agent.is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir is blocked: {workspace_dir}")
     repo = Path(workspace_dir).resolve()
+    models = validate_qwen_models(qwen_models, require_installed=True)
     policy = load_policy()
     rid = validate_run_id(run_id) if run_id else (
         datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
@@ -2355,6 +2409,7 @@ def run_pipeline(
                 "max_minutes": eff_minutes,
                 "codex_model": valid_codex_model,
                 "codex_reasoning_effort": valid_codex_effort,
+                "qwen_models": models,
                 "status": "running",
                 "stage": "init",
                 "replan_count": 0,
@@ -2406,6 +2461,7 @@ def resume_pipeline(
     cur_br = br_res["stdout"].strip()
     if br_res["exit_code"] != 0 or not cur_br or (state.get("branch") and cur_br != state["branch"]):
         raise RuntimeError(f"Workspace branch mismatch on resume: expected '{state.get('branch')}', found '{cur_br}'.")
+    state["qwen_models"] = validate_qwen_models(state.get("qwen_models"), require_installed=True)
     policy = load_policy()
 
     with GpuLock(run_id=rid, lock_path=lock_path):
@@ -2564,6 +2620,7 @@ def main() -> None:
         help="Optional Codex model override (e.g. " + ", ".join(slug for slug, _ in RECOMMENDED_CODEX_MODELS) + ")",
     )
     p_run.add_argument("--codex-reasoning", default=None, choices=["low", "medium", "high", "xhigh"])
+    p_run.add_argument("--qwen-models", help="JSON map of Qwen role overrides for this run")
     p_run.add_argument("--skip-doctor", action="store_true")
     p_run.add_argument("--json", action="store_true")
 
@@ -2649,6 +2706,7 @@ def main() -> None:
                 skip_doctor=args.skip_doctor,
                 codex_model=args.codex_model,
                 codex_reasoning_effort=args.codex_reasoning,
+                qwen_models=json.loads(args.qwen_models) if args.qwen_models else None,
             )
         except Exception as exc:
             print(json.dumps({"run_id": args.run_id, "status": "failed", "error": str(exc)}, indent=2, ensure_ascii=False))

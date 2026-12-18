@@ -106,6 +106,18 @@ DASHBOARD_HTML = """<!doctype html>
     <input id="cwdInput" value="C:\\Qwen" />
     <label>Task Prompt</label>
     <textarea id="taskInput" rows="3" placeholder="Describe the feature or bug fix..."></textarea>
+    <fieldset style="border:1px solid var(--border);border-radius:8px;margin:10px 0;padding:8px">
+      <legend>Local Qwen models</legend>
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+        <div><label for="qwenPlanner">Planner (and Triage)</label><select id="qwenPlanner"></select></div>
+        <div><label for="qwenCoder">Coder</label><select id="qwenCoder"></select></div>
+        <div><label for="qwenTester">Tester</label><select id="qwenTester"></select></div>
+        <div><label for="qwenReviewer">Reviewer</label><select id="qwenReviewer"></select></div>
+      </div>
+      <div id="qwenModelsInfo" role="status" style="margin-top:6px;color:var(--muted);font-size:11px">
+        Models switch when each role starts. Choosing one does not load it now.
+      </div>
+    </fieldset>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
       <div>
         <label>Codex Model</label>
@@ -348,6 +360,23 @@ async function runDoctor() {
     out.textContent = JSON.stringify(res, null, 2);
   } catch (e) { out.textContent = 'Error: ' + e.message; }
 }
+const localRoles = { planner: 'qwenPlanner', coder: 'qwenCoder', tester: 'qwenTester', reviewer: 'qwenReviewer' };
+async function loadQwenModels() {
+  try {
+    const data = await api('GET', '/api/qwen-models');
+    for (const [role, id] of Object.entries(localRoles)) {
+      const select = document.getElementById(id);
+      select.replaceChildren(new Option('Default: ' + data.defaults[role], ''));
+      for (const model of data.models) {
+        const option = new Option(model.name + (model.installed ? '' : ' (not installed)'), model.id);
+        option.disabled = !model.installed;
+        select.appendChild(option);
+      }
+    }
+  } catch (e) {
+    document.getElementById('qwenModelsInfo').textContent = 'Could not list local models. Starting a run will use defaults.';
+  }
+}
 async function launchRun() {
   const cwd = document.getElementById('cwdInput').value.trim();
   const task = document.getElementById('taskInput').value.trim();
@@ -356,6 +385,11 @@ async function launchRun() {
   const codex_model = document.getElementById('codexModelInput').value.trim();
   const codex_reasoning_effort = document.getElementById('codexEffortSelect').value.trim();
   const msg = document.getElementById('launchMsg');
+  const qwen_models = {};
+  for (const [role, id] of Object.entries(localRoles)) {
+    const profile = document.getElementById(id).value;
+    if (profile) qwen_models[role] = profile;
+  }
   try {
     const res = await api('POST', '/api/runs', {
       cwd,
@@ -366,6 +400,7 @@ async function launchRun() {
       no_pr: !enable_pr,
       codex_model,
       codex_reasoning_effort,
+      qwen_models,
     });
     msg.textContent = 'Started run ' + res.run_id + ' (PID ' + res.pid + ')';
     pollStatus();
@@ -388,6 +423,7 @@ async function resumeRun(runId, cwd) {
 }
 pollStatus();
 setInterval(pollStatus, 3000);
+loadQwenModels();
 </script>
 </body>
 </html>
@@ -632,6 +668,19 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             self._send_html(200, html)
             return
 
+        if parsed.path == "/api/qwen-models":
+            self._send_json(200, {
+                "defaults": {
+                    role: qwen_agent.MODEL_PROFILES[profile]["alias"]
+                    for role, profile in qwen_team.QWEN_ROLE_DEFAULTS.items()
+                },
+                "models": [
+                    {"id": profile, "name": model["alias"], "installed": qwen_agent.is_profile_installed(profile)}
+                    for profile, model in qwen_agent.MODEL_PROFILES.items()
+                ],
+            })
+            return
+
         if parsed.path == "/api/status":
             swap_models = qwen_agent.get_llama_swap_running_models(self.server.base_url, timeout=1)
             recent: list[dict[str, Any]] = []
@@ -795,6 +844,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             try:
                 codex_model = qwen_team.validate_codex_model(body.get("codex_model"))
                 codex_effort = qwen_team.validate_codex_effort(body.get("codex_reasoning_effort"))
+                qwen_models = qwen_team.validate_qwen_models(body.get("qwen_models"), require_installed=True)
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -821,6 +871,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     cmd += ["--codex-model", codex_model]
                 if codex_effort:
                     cmd += ["--codex-reasoning", codex_effort]
+                if qwen_models:
+                    cmd += ["--qwen-models", json.dumps(qwen_models, separators=(",", ":"))]
                 qwen_team._update_recent_runs(
                     {
                         "run_id": rid,
@@ -852,6 +904,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                         "status": "launched",
                         "local_only": local_only,
                         "no_pr": no_pr,
+                        "qwen_models": qwen_models,
                     },
                 )
             return
