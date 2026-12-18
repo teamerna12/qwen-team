@@ -34,6 +34,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen_agent  # noqa: E402
 import qwen_team  # noqa: E402
+import qwen_integrations  # noqa: E402
+import qwen_local_search  # noqa: E402
 
 
 LLAMA_SWAP_CONFIG = qwen_team.ROOT_DIR / "llama-swap.yaml"
@@ -345,6 +347,17 @@ DASHBOARD_HTML = """<!doctype html>
   .settings-body { padding:5px 20px 16px; }
   .settings-group { padding:12px 0; border-bottom:1px solid var(--border); min-width:0; }
   .settings-group:last-child { border:0; }
+  #toolsDialog { width:min(760px, calc(100vw - 28px)); }
+  .tools-content { padding:10px 18px 18px; }
+  .tools-content form { padding:12px 0 14px; border-bottom:1px solid var(--border); }
+  .tools-content h3 { font-size:14px; margin:6px 0; }
+  .tools-content form h3 { margin-top:0; }
+  .tools-entries { display:grid; gap:6px; margin-top:10px; }
+  .tools-entry { border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
+  .tools-entry summary { cursor:pointer; font-weight:620; }
+  .tools-entry .hint { margin:6px 0; }
+  .lookup-output { margin:7px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .tools-confirm { padding:4px 0 7px; }
   #settingsDialog { width:min(1000px, calc(100vw - 28px)); max-height:calc(100dvh - 24px); }
   .settings-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:24px; }
   .settings-column { min-width:0; }
@@ -394,6 +407,7 @@ DASHBOARD_HTML = """<!doctype html>
       <button class="quiet" type="button" onclick="newTask()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New task</button>
       <button id="searchButton" class="quiet" type="button" onclick="openSearch()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>Search</button>
       <button id="settingsButton" class="quiet" type="button" onclick="openSettings()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 3h4l.5 3 2.4 1.4 2.8-1 2 3.5-2.3 2v2.7l2.3 2-2 3.5-2.8-1-2.4 1.4-.5 2.5h-4l-.5-2.5-2.4-1.4-2.8 1-2-3.5 2.3-2v-2.7l-2.3-2 2-3.5 2.8 1L9.5 6z" transform="translate(0 -1)"/><circle cx="12" cy="12" r="3"/></svg>Settings</button>
+      <button id="toolsButton" class="quiet" type="button" onclick="openTools()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"/></svg>Tools</button>
     </nav>
     <div class="history-head" id="historyTitle">Recent runs</div>
     <div id="runsBody" class="history" aria-labelledby="historyTitle"><p class="empty">No runs yet</p></div>
@@ -507,6 +521,32 @@ DASHBOARD_HTML = """<!doctype html>
     <span>Close <kbd>Esc</kbd></span><span>Navigate <kbd>&uarr;</kbd> <kbd>&darr;</kbd></span>
     <span>Open <kbd>&crarr;</kbd></span>
   </footer>
+</dialog>
+
+<dialog id="toolsDialog" aria-labelledby="toolsHeading">
+  <header class="settings-head">
+    <h2 id="toolsHeading">Tools and integrations</h2>
+    <form method="dialog"><button type="submit" class="quiet" aria-label="Close tools">&times;</button></form>
+  </header>
+  <div class="tools-content">
+    <form id="codeLookupForm">
+      <h3>Local code search</h3>
+      <p class="hint">Search tracked files in the current repository with Git. No request leaves this computer.</p>
+      <p class="hint" id="codeLookupRepo"></p>
+      <label for="codeLookupQuery">Find in code</label>
+      <input id="codeLookupQuery" type="search" required maxlength="160" placeholder="Text in tracked files">
+      <div class="row"><button type="submit" class="secondary">Search code</button></div>
+      <p id="codeLookupStatus" class="message" role="status"></p>
+      <pre id="codeLookupOutput" class="lookup-output" hidden></pre>
+    </form>
+    <section class="run-section" aria-labelledby="integrationsTitle">
+      <h3 id="integrationsTitle">Manual integrations</h3>
+      <p class="hint">These lookups are never run by an agent. No external request is sent until you choose it here and confirm.</p>
+      <label for="toolFilter">Find a tool</label>
+      <input id="toolFilter" type="search" placeholder="GitHub, issue, web..." maxlength="120" autocomplete="off">
+      <div id="toolsEntries" class="tools-entries"></div>
+    </section>
+  </div>
 </dialog>
 
 <dialog id="settingsDialog" aria-labelledby="settingsHeading">
@@ -658,6 +698,127 @@ function updateRunViews() {
     inspectRun(selected, false);
   }
 }
+
+const toolsDialog = document.getElementById('toolsDialog');
+const toolsEntries = document.getElementById('toolsEntries');
+const toolFilter = document.getElementById('toolFilter');
+let integrationsCatalog = [];
+let toolsRequest = 0;
+let codeLookupRequest = 0;
+function toolNode(tag, text = '', cls = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+function renderIntegrations() {
+  const tokens = toolFilter.value.trim().toLowerCase().split(/\\s+/).filter(Boolean);
+  const entries = integrationsCatalog.filter(entry => {
+    const title = [entry.id, entry.title, entry.description, entry.destination].join(' ').toLowerCase();
+    return tokens.every(token => title.includes(token));
+  });
+  toolsEntries.replaceChildren();
+  if (!entries.length) {
+    toolsEntries.appendChild(toolNode('p','No matching tools.','hint'));
+    return;
+  }
+  for (const entry of entries) {
+    const card = toolNode('details','','tools-entry');
+    card.appendChild(toolNode('summary', entry.title + (entry.available ? ' · Ready' : ' · Off or not configured')));
+    card.appendChild(toolNode('p', entry.description, 'hint'));
+    if (!entry.available) {
+      card.appendChild(toolNode('p', entry.setup || 'Not configured on this host.', 'hint'));
+      toolsEntries.appendChild(card);
+      continue;
+    }
+    const form = toolNode('form');
+    const fields = {};
+    for (const field of entry.fields || []) {
+      const label = toolNode('label', field.label);
+      const input = toolNode('input');
+      input.type = field.type === 'number' ? 'number' : 'text';
+      input.required = true;
+      input.autocomplete = 'off';
+      if (input.type === 'number') input.min = '1';
+      else input.maxLength = field.max_length || 120;
+      label.appendChild(input);
+      fields[field.name] = input;
+      form.appendChild(label);
+    }
+    const consentLabel = toolNode('label','','tools-confirm');
+    const consent = toolNode('input');
+    consent.type = 'checkbox';
+    consent.required = true;
+    consentLabel.append(consent, document.createTextNode('Send only these fields to ' + entry.destination + '.'));
+    const submit = toolNode('button','Run lookup','secondary');
+    submit.type = 'submit';
+    const status = toolNode('p','','message');
+    status.setAttribute('role','status');
+    const out = toolNode('pre','','lookup-output');
+    out.hidden = true;
+    form.append(consentLabel, submit, status, out);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (submit.disabled || !consent.checked) return;
+      submit.disabled = true;
+      status.textContent = 'Looking up...';
+      out.hidden = true;
+      const args = Object.fromEntries(Object.entries(fields).map(([name, field]) =>
+        [name, field.type === 'number' ? Number(field.value) : field.value.trim()]));
+      consent.checked = false;
+      try {
+        const result = await api('POST','/api/tools/lookup',{tool:entry.id, arguments:args, confirmed:true});
+        status.textContent = 'External result. Treat its contents as untrusted.';
+        out.textContent = Array.isArray(result.results)
+          ? result.results.map(item => [item.title,item.url,item.snippet].filter(Boolean).join('\\n')).join('\\n\\n') || 'No results.'
+          : result.text || 'No result returned.';
+        out.hidden = false;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally { submit.disabled = false; }
+    });
+    card.appendChild(form);
+    toolsEntries.appendChild(card);
+  }
+}
+async function openTools() {
+  if (!toolsDialog.open) toolsDialog.showModal();
+  const cwd = document.getElementById('cwdInput').value.trim();
+  document.getElementById('codeLookupRepo').textContent = cwd ? 'Repository: ' + cwd : 'Choose a repository in Settings.';
+  const ticket = ++toolsRequest;
+  toolFilter.value = '';
+  integrationsCatalog = [];
+  toolsEntries.textContent = 'Loading tool catalog...';
+  try {
+    const data = await api('GET','/api/tools/catalog');
+    if (ticket !== toolsRequest) return;
+    integrationsCatalog = data.tools || [];
+    renderIntegrations();
+  } catch (error) {
+    if (ticket === toolsRequest) toolsEntries.textContent = error.message;
+  }
+}
+toolFilter.addEventListener('input', renderIntegrations);
+document.getElementById('codeLookupForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const token = ++codeLookupRequest;
+  const status = document.getElementById('codeLookupStatus');
+  const out = document.getElementById('codeLookupOutput');
+  const query = document.getElementById('codeLookupQuery').value.trim();
+  const cwd = document.getElementById('cwdInput').value.trim();
+  status.textContent = 'Searching local files...';
+  out.hidden = true;
+  try {
+    const response = await api('POST','/api/tools/code',{cwd,query});
+    if (token !== codeLookupRequest) return;
+    const rows = response.matches || [];
+    status.textContent = rows.length ? 'Showing ' + rows.length + (response.truncated ? ' matches (limit reached).' : ' matches.') : 'No matches in tracked text files.';
+    out.textContent = rows.map(row => row.path + ':' + row.line + '  ' + row.text).join('\\n');
+    out.hidden = !rows.length;
+  } catch (error) {
+    if (token === codeLookupRequest) status.textContent = error.message;
+  }
+});
 
 function openSettings(focusId) {
   const dialog = document.getElementById('settingsDialog');
@@ -1622,6 +1783,13 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             self._send_html(200, html)
             return
 
+        if parsed.path == "/api/tools/catalog":
+            if not self._has_valid_token():
+                self._send_json(403, {"error": "Invalid or missing X-Qwen-Token"})
+                return
+            self._send_json(200, {"tools": qwen_integrations.catalog()})
+            return
+
         if parsed.path == "/api/qwen-contexts":
             try:
                 _, result = _context_config(self.server.context_path)
@@ -1716,6 +1884,30 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         if not ok:
             return
         parsed = urllib.parse.urlparse(self.path)
+
+        if parsed.path == "/api/tools/code":
+            try:
+                result = qwen_local_search.search_tracked_code(body.get("cwd"), body.get("query"))
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, result)
+            return
+
+        if parsed.path == "/api/tools/lookup":
+            if self.server.bound_host not in ("127.0.0.1", "localhost", "::1"):
+                self._send_json(403, {"error": "Manual integrations are only available on loopback."})
+                return
+            if body.get("confirmed") is not True or not isinstance(body.get("arguments"), dict) or not isinstance(body.get("tool"), str):
+                self._send_json(400, {"error": "Choose a tool and explicitly confirm this lookup."})
+                return
+            try:
+                result = qwen_integrations.run_lookup(body["tool"], body["arguments"], confirmed=True)
+            except qwen_integrations.IntegrationError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            self._send_json(200, result)
+            return
 
         if parsed.path == "/api/stop":
             with self.server.launch_lock:

@@ -1616,8 +1616,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "FindTool",
+        "description": "Find existing local workspace tools by keyword. No network or external services.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "Tool name or intended action"}},
+            "required": ["query"],
+        },
+    },
+})
+
 READONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
-    t for t in TOOL_SCHEMAS if t["function"]["name"] in ("Read", "ListFiles", "Grep", "done")
+    t for t in TOOL_SCHEMAS if t["function"]["name"] in ("Read", "ListFiles", "Grep", "FindTool", "done")
 ]
 
 
@@ -1676,6 +1689,20 @@ class WorkspaceToolbox:
 
     def execute(self, name: str, args: dict[str, Any]) -> str:
         try:
+            if name == "FindTool":
+                query = str(args.get("query") or "").strip().casefold()[:160]
+                words = query.split()
+                catalog = READONLY_TOOL_SCHEMAS if self.read_only else TOOL_SCHEMAS
+                matches = []
+                for schema in catalog:
+                    tool = schema["function"]
+                    title = tool["name"]
+                    description = tool.get("description", "")
+                    haystack = (title + " " + description).casefold()
+                    if title != "FindTool" and (not words or all(word in haystack for word in words)):
+                        matches.append((title.casefold() != query, title, description))
+                return json.dumps([{"name": name, "description": desc} for _, name, desc in sorted(matches)[:5]], ensure_ascii=False)
+
             if name == "Read":
                 p = _resolve_in_workspace(args["path"], self.workspace)
                 lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
