@@ -84,6 +84,26 @@ def validate_qwen_models(value: Any, *, require_installed: bool = False) -> dict
     return models
 
 
+def validate_qwen_routing(
+    models_input: Any, fallbacks_input: Any, *, require_installed: bool = False,
+) -> tuple[dict[str, str], dict[str, str]]:
+    models = validate_qwen_models(models_input)
+    if fallbacks_input is not None and not isinstance(fallbacks_input, dict):
+        raise ValueError("qwen_fallbacks must be an object keyed by role")
+    fallbacks = validate_qwen_models(fallbacks_input)
+    for role, backup in fallbacks.items():
+        primary = models.get(role, QWEN_ROLE_DEFAULTS[role])
+        if backup == primary:
+            raise ValueError(f"Backup model for {role} must differ from its primary model")
+        if require_installed and not qwen_agent.is_profile_installed(backup):
+            raise ValueError(f"Backup model files for {role} are missing or incomplete")
+    if require_installed:
+        # A named ready backup may cover an unavailable primary during startup.
+        validate_qwen_models({role: profile for role, profile in models.items() if role not in fallbacks},
+                             require_installed=True)
+    return models, fallbacks
+
+
 DEFAULT_POLICY: dict[str, Any] = {
     "version": 2,
     "sandbox": {
@@ -473,6 +493,8 @@ def run_doctor(
     no_pr: bool = True,
     lock_path: Path = GPU_LOCK_PATH,
     policy: dict[str, Any] | None = None,
+    qwen_models: dict[str, str] | None = None,
+    qwen_fallbacks: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run preflight diagnostics. Never mutates .gpu.lock when read_only_lock=True."""
     if check_remote is None:
@@ -557,7 +579,12 @@ def run_doctor(
     # 3. Model profiles
     installed = {k: qwen_agent.is_profile_installed(k) for k in qwen_agent.MODEL_PROFILES}
     checks["models"] = installed
-    if not installed.get("qwen4"):
+    qwen4_needed = any(
+        (qwen_models or {}).get(role, default) == "qwen4"
+        and not installed.get((qwen_fallbacks or {}).get(role, ""))
+        for role, default in QWEN_ROLE_DEFAULTS.items()
+    )
+    if not installed.get("qwen4") and qwen4_needed:
         errors.append("Required model profile 'qwen4' is missing or incomplete.")
     if not installed.get("qwen3.8-flash-next"):
         warnings.append("Model profile 'qwen3.8-flash-next' is missing or incomplete; Coder may require fallback.")
@@ -1042,7 +1069,7 @@ class RunContext:
 
     def stage_model(self, alias: str) -> None:
         """Record the runtime model after preparation, not the requested default."""
-        self.stage_runtime = {"phase": "running", "model": alias}
+        self.stage_runtime.update(phase="running", model=alias)
         self.save_state()
 
     def _record_stage(self, now: str) -> dict[str, Any]:
@@ -1060,6 +1087,7 @@ class RunContext:
                 del history[:-80]
             previous.update(self.stage_runtime)
         elif previous and not previous.get("ended_at"):
+            previous.update(self.stage_runtime)
             previous.update(ended_at=now, outcome=status.capitalize())
         return previous
 
@@ -1089,6 +1117,7 @@ class RunContext:
                 "updated_at": now,
                 "stage_model": current.get("model"),
                 "stage_phase": current.get("phase"),
+                "stage_fallback_reason": current.get("fallback_reason"),
             }
         )
 
@@ -1139,16 +1168,42 @@ def _role_model(ctx: RunContext, role: str) -> str:
 
 def _prewarm_role(ctx: RunContext, role: str) -> tuple[str, str]:
     profile = _role_model(ctx, role)
+    backup = ctx.state.get("qwen_fallbacks", {}).get(role)
     try:
+        if backup and not qwen_agent.is_profile_installed(profile):
+            raise RuntimeError("Primary model files unavailable")
         return profile, _prewarm_profile(ctx, profile)
-    except Exception as exc:
-        if role not in ctx.state.get("qwen_models", {}):
+    except StagePauseError:
+        raise
+    except Exception:
+        if not backup and role not in ctx.state.get("qwen_models", {}):
             raise
         alias = qwen_agent.MODEL_PROFILES[profile]["alias"]
+        reason = f"Selected {role} model {alias} could not start."
+        if backup:
+            ctx.check_stop_or_budget()
+            backup_alias = qwen_agent.MODEL_PROFILES[backup]["alias"]
+            ctx.stage_runtime.update(
+                phase="preparing_backup",
+                fallback_reason=f"{alias} could not start. Trying approved backup {backup_alias}.",
+            )
+            ctx.save_state()
+            try:
+                if not qwen_agent.is_profile_installed(backup):
+                    raise RuntimeError("Backup model files unavailable")
+                effective_alias = _prewarm_profile(ctx, backup)
+            except StagePauseError:
+                raise
+            except Exception:
+                reason += f" Approved backup {backup_alias} could not start either."
+                ctx.stage_runtime["fallback_reason"] = reason
+            else:
+                ctx.stage_runtime["fallback_reason"] = f"{alias} could not start. Used approved backup {effective_alias}."
+                return backup, effective_alias
         ctx.state["status"] = "paused"
-        ctx.state["pause_reason"] = f"Selected {role} model {alias} could not start: {exc}"
+        ctx.state["pause_reason"] = reason
         ctx.save_state()
-        raise StagePauseError(ctx.state["pause_reason"]) from exc
+        raise StagePauseError(reason) from None
 
 
 def _call_structured_json(
@@ -1405,7 +1460,7 @@ def stage_code(ctx: RunContext, attempt: int, feedback: str = "", extra_allowed:
     ctx.state["stage"] = f"code_attempt_{attempt}"
     ctx.save_state()
 
-    if "coder" in ctx.state.get("qwen_models", {}):
+    if "coder" in ctx.state.get("qwen_models", {}) or "coder" in ctx.state.get("qwen_fallbacks", {}):
         profile, alias = _prewarm_role(ctx, "coder")
     else:
         profile = QWEN_ROLE_DEFAULTS["coder"]
@@ -1467,7 +1522,7 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
     ctx.state["stage"] = f"test_attempt_{attempt}"
     ctx.save_state()
 
-    if "tester" in ctx.state.get("qwen_models", {}):
+    if "tester" in ctx.state.get("qwen_models", {}) or "tester" in ctx.state.get("qwen_fallbacks", {}):
         profile, alias = _prewarm_role(ctx, "tester")
     else:
         profile = QWEN_ROLE_DEFAULTS["tester"]
@@ -2426,13 +2481,14 @@ def run_pipeline(
     codex_model: str | None = None,
     codex_reasoning_effort: str | None = None,
     qwen_models: dict[str, str] | None = None,
+    qwen_fallbacks: dict[str, str] | None = None,
     public_repo_query: str | None = None,
 ) -> dict[str, Any]:
     public_query = qwen_public_repo.validate_public_query(public_repo_query)
     if qwen_agent.is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir is blocked: {workspace_dir}")
     repo = Path(workspace_dir).resolve()
-    models = validate_qwen_models(qwen_models, require_installed=True)
+    models, fallbacks = validate_qwen_routing(qwen_models, qwen_fallbacks)
     policy = load_policy()
     rid = validate_run_id(run_id) if run_id else (
         datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha1(task.encode("utf-8")).hexdigest()[:6]
@@ -2448,6 +2504,7 @@ def run_pipeline(
         doc = run_doctor(
             repo, check_remote=not no_pr, read_only_lock=True, base_url=base_url,
             local_only=local_only, no_pr=no_pr, lock_path=lock_path, policy=policy,
+            qwen_models=models, qwen_fallbacks=fallbacks,
         )
         if not doc["ok"]:
             err_msg = "Preflight doctor failed: " + "; ".join(doc["errors"])
@@ -2520,6 +2577,7 @@ def run_pipeline(
                 "codex_model": valid_codex_model,
                 "codex_reasoning_effort": valid_codex_effort,
                 "qwen_models": models,
+                "qwen_fallbacks": fallbacks,
                 "status": "running",
                 "stage": "init",
                 "replan_count": 0,
@@ -2577,7 +2635,9 @@ def resume_pipeline(
     cur_br = br_res["stdout"].strip()
     if br_res["exit_code"] != 0 or not cur_br or (state.get("branch") and cur_br != state["branch"]):
         raise RuntimeError(f"Workspace branch mismatch on resume: expected '{state.get('branch')}', found '{cur_br}'.")
-    state["qwen_models"] = validate_qwen_models(state.get("qwen_models"), require_installed=True)
+    state["qwen_models"], state["qwen_fallbacks"] = validate_qwen_routing(
+        state.get("qwen_models"), state.get("qwen_fallbacks"),
+    )
     policy = load_policy()
 
     with GpuLock(run_id=rid, lock_path=lock_path):
@@ -2738,6 +2798,7 @@ def main() -> None:
     )
     p_run.add_argument("--codex-reasoning", default=None, choices=["low", "medium", "high", "xhigh"])
     p_run.add_argument("--qwen-models", help="JSON map of Qwen role overrides for this run")
+    p_run.add_argument("--qwen-fallbacks", help="JSON map of explicitly approved local backup profiles by role")
     p_run.add_argument("--public-repo-query", help="Approve this exact public GitHub query for one Planner lookup in this run")
     p_run.add_argument("--skip-doctor", action="store_true")
     p_run.add_argument("--json", action="store_true")
@@ -2826,6 +2887,7 @@ def main() -> None:
                 codex_model=args.codex_model,
                 codex_reasoning_effort=args.codex_reasoning,
                 qwen_models=json.loads(args.qwen_models) if args.qwen_models else None,
+                qwen_fallbacks=json.loads(args.qwen_fallbacks) if args.qwen_fallbacks else None,
                 public_repo_query=args.public_repo_query,
             )
         except Exception as exc:

@@ -389,6 +389,9 @@ DASHBOARD_HTML = """<!doctype html>
   .model-lineup { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,116px),1fr)); gap:6px; padding-top:8px; }
   button.model-chip { display:grid; align-content:start; gap:3px; min-width:0; padding:8px; text-align:left; background:#f6f6f6; border:1px solid var(--border); border-radius:9px; }
   button.model-chip:hover { background:#ededed; }
+  .chip-backup { color:var(--muted); font-size:11px; overflow-wrap:anywhere; }
+  .backup-label { font-size:11px; margin-top:7px; }
+  .backup-select { font-size:12px; }
   .model-role { color:var(--muted); font-size:11px; font-weight:650; }
   .model-value { font-size:12px; font-weight:620; overflow-wrap:anywhere; }
   .model-chip[data-off] .model-value { color:var(--muted); }
@@ -541,10 +544,10 @@ DASHBOARD_HTML = """<!doctype html>
         <label class="sr-only" for="taskInput">Task prompt</label>
         <textarea id="taskInput" rows="3" placeholder="Describe your task..." required></textarea>
         <div class="model-lineup" aria-label="Models for this run">
-          <button type="button" class="quiet model-chip" id="plannerChip" onclick="openSettings('qwenPlanner')"><span class="model-role">Planner</span><span class="model-value">Default</span></button>
-          <button type="button" class="quiet model-chip" id="coderChip" onclick="openSettings('qwenCoder')"><span class="model-role">Coder</span><span class="model-value">Default</span></button>
-          <button type="button" class="quiet model-chip" id="testerChip" onclick="openSettings('qwenTester')"><span class="model-role">QA / Tester</span><span class="model-value">Default</span></button>
-          <button type="button" class="quiet model-chip" id="reviewerChip" onclick="openSettings('qwenReviewer')"><span class="model-role">Reviewer</span><span class="model-value">Default</span></button>
+          <button type="button" class="quiet model-chip" id="plannerChip" onclick="openSettings('qwenPlanner')"><span class="model-role">Planner</span><span class="model-value">Default</span><small class="chip-backup" hidden></small></button>
+          <button type="button" class="quiet model-chip" id="coderChip" onclick="openSettings('qwenCoder')"><span class="model-role">Coder</span><span class="model-value">Default</span><small class="chip-backup" hidden></small></button>
+          <button type="button" class="quiet model-chip" id="testerChip" onclick="openSettings('qwenTester')"><span class="model-role">QA / Tester</span><span class="model-value">Default</span><small class="chip-backup" hidden></small></button>
+          <button type="button" class="quiet model-chip" id="reviewerChip" onclick="openSettings('qwenReviewer')"><span class="model-role">Reviewer</span><span class="model-value">Default</span><small class="chip-backup" hidden></small></button>
           <button type="button" class="quiet model-chip" id="codexChip" onclick="openSettings('enableCodexChk')" data-off><span class="model-role">ChatGPT / Codex</span><span class="model-value">Off</span></button>
         </div>
         <div class="composer-bar">
@@ -705,13 +708,21 @@ DASHBOARD_HTML = """<!doctype html>
       <fieldset style="border:1px solid var(--border);border-radius:8px;margin:10px 0;padding:8px">
       <legend>Local Qwen models</legend>
       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
-        <div><label for="qwenPlanner">Planner (and Triage)</label><select id="qwenPlanner"></select></div>
-        <div><label for="qwenCoder">Coder</label><select id="qwenCoder"></select></div>
-        <div><label for="qwenTester">Tester</label><select id="qwenTester"></select></div>
-        <div><label for="qwenReviewer">Reviewer</label><select id="qwenReviewer"></select></div>
+        <div><label for="qwenPlanner">Planner (and Triage)</label><select id="qwenPlanner"></select>
+          <label class="backup-label" for="qwenPlannerBackup">Backup for Planner (and Triage)</label>
+          <select class="backup-select" id="qwenPlannerBackup"><option value="">Default behavior</option></select></div>
+        <div><label for="qwenCoder">Coder</label><select id="qwenCoder"></select>
+          <label class="backup-label" for="qwenCoderBackup">Backup for Coder</label>
+          <select class="backup-select" id="qwenCoderBackup"><option value="">Default behavior</option></select></div>
+        <div><label for="qwenTester">Tester</label><select id="qwenTester"></select>
+          <label class="backup-label" for="qwenTesterBackup">Backup for Tester</label>
+          <select class="backup-select" id="qwenTesterBackup"><option value="">Default behavior</option></select></div>
+        <div><label for="qwenReviewer">Reviewer</label><select id="qwenReviewer"></select>
+          <label class="backup-label" for="qwenReviewerBackup">Backup for Reviewer</label>
+          <select class="backup-select" id="qwenReviewerBackup"><option value="">Default behavior</option></select></div>
       </div>
       <div id="qwenModelsInfo" role="status" style="margin-top:6px;color:var(--muted);font-size:11px">
-        Models switch when each role starts. Choosing one does not load it now.
+        Backup is optional and local. It runs only if the primary cannot start, not when code or tests fail. Default behavior is unchanged.
       </div>
     </fieldset>
       <details id="contextSettings">
@@ -971,8 +982,13 @@ function updateComposerHints() {
   repoChip.title = repo;
   for (const [role, id] of Object.entries(localRoles)) {
     const option = document.getElementById(id).selectedOptions[0];
-    document.querySelector('#' + role + 'Chip .model-value').textContent =
+    const chip = document.getElementById(role + 'Chip');
+    chip.querySelector('.model-value').textContent =
       option ? option.textContent.replace(/^Default: /, '') : 'Default';
+    const backup = document.getElementById(id + 'Backup').selectedOptions[0];
+    const backupNote = chip.querySelector('.chip-backup');
+    backupNote.hidden = !backup?.value;
+    backupNote.textContent = backup?.value ? 'Backup: ' + backup.textContent : '';
   }
   const codexModel = document.getElementById('codexModelInput');
   const effort = document.getElementById('codexEffortSelect').value;
@@ -1482,9 +1498,23 @@ document.getElementById('contextForm').addEventListener('submit', async event =>
   } finally { setContextBusy(contextRevision === null); }
 });
 const localRoles = { planner: 'qwenPlanner', coder: 'qwenCoder', tester: 'qwenTester', reviewer: 'qwenReviewer' };
+let modelCatalog = null;
+function refreshBackupOptions(role, id) {
+  if (!modelCatalog) return;
+  const override = document.getElementById(id).value;
+  const primary = override || modelCatalog.default_ids[role];
+  const backup = document.getElementById(id + 'Backup');
+  const previous = backup.value;
+  backup.replaceChildren(new Option(override ? 'No backup (pause)' : 'Default behavior', ''));
+  for (const model of modelCatalog.models) {
+    if (model.installed && model.id !== primary) backup.appendChild(new Option(model.name, model.id));
+  }
+  if (Array.from(backup.options).some(option => option.value === previous)) backup.value = previous;
+}
 async function loadQwenModels() {
   try {
     const data = await api('GET', '/api/qwen-models');
+    modelCatalog = data;
     for (const [role, id] of Object.entries(localRoles)) {
       const select = document.getElementById(id);
       select.replaceChildren(new Option('Default: ' + data.defaults[role], ''));
@@ -1493,6 +1523,11 @@ async function loadQwenModels() {
         option.disabled = !model.installed;
         select.appendChild(option);
       }
+      refreshBackupOptions(role, id);
+      select.addEventListener('change', () => {
+        refreshBackupOptions(role, id);
+        updateComposerHints();
+      });
     }
   } catch (e) {
     document.getElementById('qwenModelsInfo').textContent = 'Could not list local models. Starting a run will use defaults.';
@@ -1515,9 +1550,12 @@ async function launchRun() {
   }
   const msg = document.getElementById('launchMsg');
   const qwen_models = {};
+  const qwen_fallbacks = {};
   for (const [role, id] of Object.entries(localRoles)) {
     const profile = document.getElementById(id).value;
+    const backup = document.getElementById(id + 'Backup').value;
     if (profile) qwen_models[role] = profile;
+    if (backup) qwen_fallbacks[role] = backup;
   }
   const start = document.getElementById('startRun');
   if (start.disabled) return;
@@ -1537,6 +1575,7 @@ async function launchRun() {
       codex_model,
       codex_reasoning_effort,
       qwen_models,
+      qwen_fallbacks,
       ...(publicRepoConsent ? {public_repo_confirmed:true, public_repo_query:publicRepoQuery} : {}),
     });
     submittedRunId = res.run_id;
@@ -1595,7 +1634,8 @@ function renderRunTimeline(run, data = {}) {
     badge.className = 'hint step-status';
     const loading = /^(plan|review|post_codex_review|code_attempt_\\d+|test_attempt_\\d+|triage_\\d+)$/.test(step.stage || '');
     badge.textContent = interrupted ? status[0].toUpperCase() + status.slice(1)
-      : current ? (hasHistory && loading && !step.model ? 'Preparing model' : (status === 'starting' ? 'Starting' : 'In progress'))
+      : current ? (step.phase === 'preparing_backup' ? 'Preparing backup'
+        : hasHistory && loading && !step.model ? 'Preparing model' : (status === 'starting' ? 'Starting' : 'In progress'))
       : (step.outcome || 'Finished');
     const meta = document.createElement('small');
     if (step.model) meta.append(document.createTextNode(step.model));
@@ -1609,6 +1649,11 @@ function renderRunTimeline(run, data = {}) {
       meta.textContent = 'Stage history is not available yet.';
     }
     node.append(name, badge, meta);
+    if (step.fallback_reason) {
+      const reason = document.createElement('small');
+      reason.textContent = step.fallback_reason;
+      node.appendChild(reason);
+    }
     list.appendChild(node);
   }
   refreshElapsedTimes();
@@ -1894,7 +1939,7 @@ document.getElementById('composer').addEventListener('submit', event => {
   event.preventDefault();
   launchRun();
 });
-for (const id of [...Object.values(localRoles), 'enableCodexChk', 'codexModelInput', 'codexEffortSelect', 'enablePrChk', 'publicRepoConsent']) {
+for (const id of [...Object.values(localRoles).map(id => id + 'Backup'), 'enableCodexChk', 'codexModelInput', 'codexEffortSelect', 'enablePrChk', 'publicRepoConsent']) {
   document.getElementById(id).addEventListener('change', updateComposerHints);
 }
 document.getElementById('cwdInput').addEventListener('input', updateComposerHints);
@@ -2083,13 +2128,17 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
 
         # Extract structured error from stdout JSON or stderr text
         err_msg = ""
+        intentional_status = None
         out_text = (out_bytes or b"").decode("utf-8", errors="replace").strip()
         err_text = (err_bytes or b"").decode("utf-8", errors="replace").strip()
         if out_text:
             try:
                 parsed = json.loads(out_text)
-                if isinstance(parsed, dict) and parsed.get("error"):
-                    err_msg = str(parsed["error"])
+                if isinstance(parsed, dict):
+                    if parsed.get("error"):
+                        err_msg = str(parsed["error"])
+                    if parsed.get("run_id") == run_id and parsed.get("status") in ("paused", "stopped"):
+                        intentional_status = parsed["status"]
             except Exception:
                 pass
         if not err_msg:
@@ -2103,6 +2152,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 last = next((i for i in items if isinstance(i, dict) and i.get("run_id") == run_id), {})
         except (OSError, ValueError):
             pass
+        if intentional_status is not None and last.get("status") == intentional_status:
+            return
         if not (last.get("status") == "failed" and last.get("error")):
             qwen_team._update_recent_runs(
                 {
@@ -2184,6 +2235,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     role: qwen_agent.MODEL_PROFILES[profile]["alias"]
                     for role, profile in qwen_team.QWEN_ROLE_DEFAULTS.items()
                 },
+                "default_ids": qwen_team.QWEN_ROLE_DEFAULTS,
                 "models": [
                     {"id": profile, "name": model["alias"], "installed": qwen_agent.is_profile_installed(profile)}
                     for profile, model in qwen_agent.MODEL_PROFILES.items()
@@ -2441,7 +2493,9 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     raise ValueError("Enter public keywords to approve a GitHub search.")
                 codex_model = qwen_team.validate_codex_model(body.get("codex_model"))
                 codex_effort = qwen_team.validate_codex_effort(body.get("codex_reasoning_effort"))
-                qwen_models = qwen_team.validate_qwen_models(body.get("qwen_models"), require_installed=True)
+                qwen_models, qwen_fallbacks = qwen_team.validate_qwen_routing(
+                    body.get("qwen_models"), body.get("qwen_fallbacks"), require_installed=True,
+                )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -2469,6 +2523,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     cmd += ["--codex-reasoning", codex_effort]
                 if qwen_models:
                     cmd += ["--qwen-models", json.dumps(qwen_models, separators=(",", ":"))]
+                if qwen_fallbacks:
+                    cmd += ["--qwen-fallbacks", json.dumps(qwen_fallbacks, separators=(",", ":"))]
                 if public_query:
                     cmd.append("--public-repo-query=" + public_query)
                 qwen_team._update_recent_runs(
@@ -2503,6 +2559,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                         "local_only": local_only,
                         "no_pr": no_pr,
                         "qwen_models": qwen_models,
+                        "qwen_fallbacks": qwen_fallbacks,
                     },
                 )
             return

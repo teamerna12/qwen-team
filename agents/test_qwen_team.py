@@ -1212,6 +1212,59 @@ class TestLocalQwenRoleOverrides(unittest.TestCase):
         self.assertEqual([c.kwargs["model_profile"] for c in agent.call_args_list], expected)
         self.assertEqual([c.kwargs["model_profile"] for c in ask.call_args_list], [expected[0], expected[-1]])
 
+    def test_backup_requires_a_different_known_local_profile(self) -> None:
+        self.assertEqual(qwen_team.validate_qwen_routing(None, None), ({}, {}))
+        with mock.patch.object(qwen_agent, "is_profile_installed", side_effect=lambda key: key != "qwen3.8-flash-next"):
+            self.assertEqual(
+                qwen_team.validate_qwen_routing({"coder":"qwen3.8-flash-next"}, {"coder":"qwen4"}, require_installed=True),
+                ({"coder":"qwen3.8-flash-next"}, {"coder":"qwen4"}),
+            )
+            for value in (["qwen4"], {"unknown":"qwen4"}, {"planner":"auto"}, {"coder":"qwen3.8-flash-next"}, {"planner":"qwen3.8-flash-next"}):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    qwen_team.validate_qwen_routing({}, value, require_installed=True)
+
+    def test_use_only_the_approved_backup_after_primary_start_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(qwen_team, "_update_recent_runs"):
+            path = Path(tmp)
+            ctx = qwen_team.RunContext(
+                run_id="backup", task="test", repo_dir=path, workspace_dir=path, run_dir=path,
+                branch="test", base_ref="main", base_sha="test", use_worktree=False,
+                worktree_gitdir=None, extra_env={}, policy=qwen_team.load_policy(),
+                stop_latch_path=path/"STOP",
+                state={"qwen_fallbacks": {"coder": "qwen3.8-27b"}, "plan": {"allowed_files": []}},
+            )
+            with (
+                mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+                mock.patch.object(qwen_team, "_prewarm_profile", side_effect=[RuntimeError("secret from runtime"), "Qwen3.8-27B"]) as prewarm,
+                mock.patch.object(qwen_agent, "run_coding_task", return_value={"summary":"done", "files_changed":[]}) as agent,
+            ):
+                qwen_team.stage_code(ctx, 1)
+                self.assertEqual([c.args[1] for c in prewarm.call_args_list], ["qwen3.8-flash-next", "qwen3.8-27b"])
+                self.assertEqual(agent.call_args.kwargs["model_profile"], "qwen3.8-27b")
+                latest = ctx.state["timeline"][-1]
+                self.assertEqual(latest["model"], "Qwen3.8-27B")
+                self.assertIn("Used approved backup", latest["fallback_reason"])
+                self.assertNotIn("secret", json.dumps(latest))
+
+            with (
+                mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+                mock.patch.object(qwen_team, "_prewarm_profile", return_value="Qwen3.8-Flash-Next") as prewarm,
+                mock.patch.object(qwen_agent, "run_coding_task", side_effect=RuntimeError("agent execution failed")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "execution failed"):
+                    qwen_team.stage_code(ctx, 2)
+                prewarm.assert_called_once_with(ctx, "qwen3.8-flash-next")
+
+            with (
+                mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+                mock.patch.object(qwen_team, "_prewarm_profile", side_effect=RuntimeError("private error")) as prewarm,
+            ):
+                with self.assertRaisesRegex(qwen_team.StagePauseError, "Approved backup .* could not start"):
+                    qwen_team.stage_code(ctx, 3)
+                self.assertEqual([c.args[1] for c in prewarm.call_args_list], ["qwen3.8-flash-next", "qwen3.8-27b"])
+                self.assertEqual(ctx.state["status"], "paused")
+                self.assertNotIn("private error", json.dumps(ctx.state))
+
     def test_explicit_choice_pauses_without_silently_falling_back(self) -> None:
         ctx = mock.Mock()
         ctx.state = {"qwen_models": {"coder": "qwen3.8-27b"}}
@@ -1391,8 +1444,10 @@ class TestWebUISecurity(unittest.TestCase):
         self.assertEqual(code, 200)
         for label in ("qwenPlanner", "qwenCoder", "qwenTester", "qwenReviewer"):
             self.assertIn(f'id="{label}"', html)
+            self.assertIn(f'id="{label}Backup"', html)
         selection = {"planner": "qwen3.8-27b", "coder": "qwen4"}
-        valid = {"cwd": str(self.tmp), "task": "test", "qwen_models": selection}
+        backup = {"coder": "qwen3.8-27b"}
+        valid = {"cwd": str(self.tmp), "task": "test", "qwen_models": selection, "qwen_fallbacks": backup}
         path = f"{self.base}/api/runs"
         code, _ = _no_proxy_request(path, method="POST", body=valid)
         self.assertEqual(code, 403)
@@ -1403,7 +1458,7 @@ class TestWebUISecurity(unittest.TestCase):
             self.assertIn("Flash-Next", catalog["defaults"]["coder"])
             self.assertEqual([m["id"] for m in catalog["models"] if not m["installed"]], ["qwen3.8-flash-next"])
             for invalid in ({"coder": "illegal"}, {"coder": "qwen3.8-flash-next"}, ["qwen4"]):
-                code, _ = _no_proxy_request(path, method="POST", headers=headers, body={**valid, "qwen_models": invalid})
+                code, _ = _no_proxy_request(path, method="POST", headers=headers, body={**valid, "qwen_models": invalid, "qwen_fallbacks": {}})
                 self.assertEqual(code, 400)
 
             proc = mock.Mock(pid=404, returncode=0)
@@ -1419,6 +1474,8 @@ class TestWebUISecurity(unittest.TestCase):
             self.assertEqual(code, 202)
             argv=popen.call_args.args[0]
             self.assertEqual(json.loads(argv[argv.index("--qwen-models")+1]), selection)
+            self.assertEqual(json.loads(argv[argv.index("--qwen-fallbacks")+1]), backup)
+            self.assertEqual(json.loads(body)["qwen_fallbacks"], backup)
             self.assertIn("--local-only", argv)
             self.assertIn("--no-pr", argv)
             self.assertEqual(json.loads(body)["qwen_models"], selection)
@@ -1541,6 +1598,18 @@ class TestWebUISecurity(unittest.TestCase):
             code, _ = call("/api/queue", {"cwd": str(self.tmp), "queue_file": "queue.jsonl"})
             self.assertEqual(code, 202)
             popen.assert_called_once()
+
+    def test_launch_watcher_preserves_intentional_paused_status(self) -> None:
+        rid = "expected-paused"
+        self.recent_path.write_text(json.dumps([{"run_id":rid,"status":"paused","error":"Backup not ready"}]), encoding="utf-8")
+        proc = mock.Mock(returncode=1)
+        proc.communicate.return_value = (json.dumps({"run_id":rid,"status":"paused","reason":"Backup not ready"}).encode(), b"")
+        qwen_team_ui.QwenTeamUIHandler._watch_launched_run(
+            None, proc, rid, str(self.tmp), "test backup", self.recent_path,
+        )
+        [recent] = json.loads(self.recent_path.read_text(encoding="utf-8"))
+        self.assertEqual(recent["status"], "paused")
+        self.assertEqual(recent["error"], "Backup not ready")
 
     def test_ui_launch_defaults_local_only_no_pr_and_records_preflight_failure(self) -> None:
         launched_cmds: list[list[str]] = []
