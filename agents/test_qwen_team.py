@@ -1317,6 +1317,45 @@ class TestWebUISecurity(unittest.TestCase):
         self.assertEqual((failed["status"], failed["verified_count"], failed["observed_count"]), ("failed", 0, 3))
         self.assertIn("Expected 42", failed["output"])
 
+    def test_run_search_matches_qa_failures_and_files_without_loading_other_repos(self) -> None:
+        rid = "lookup-fixture"
+        runs = self.tmp / ".qwen-team" / "runs"
+        run = runs / rid
+        run.mkdir(parents=True)
+        qwen_team.atomic_write_json(self.recent_path, [
+            {"run_id": rid, "repo_dir": str(self.tmp), "task": "Fix export totals", "stage": "review", "status": "completed"},
+            {"run_id": "../invalid", "repo_dir": str(self.tmp), "task": "secret untracked"},
+        ])
+        qwen_team.atomic_write_json(run / "state.json", {"timeline": [{"stage": "coder"}, {"stage": "triage"}]})
+        qwen_team.atomic_write_json(run / "plan.json", {"allowed_files": ["app/export.py"]})
+        qwen_team.atomic_write_json(run / "test_report_attempt_1.json", {
+            "passed": False, "verification_status": "failed", "error_output": "ValueError: expected 42, got 41",
+            "new_test_files": ["tests/test_export.py"], "test_evidence": {},
+        })
+        qwen_team.atomic_write_json(run / "test_report_attempt_2.json", {
+            "passed": True, "verification_status": "verified", "tests_executed": 4,
+        })
+        (run / "audit.jsonl").write_text('{"files_changed":["app/totals.py"]}\n', encoding="utf-8")
+        url = f"{self.base}/api/run-search"
+        headers = {"X-Qwen-Token": self.token}
+        def search(query: str) -> list:
+            code, payload = _no_proxy_request(url + "?" + urllib.parse.urlencode({"q": query}), headers=headers)
+            self.assertEqual(code, 200)
+            return json.loads(payload)["matches"]
+
+        self.assertEqual(_no_proxy_request(url + "?q=failed")[0], 403)
+        self.assertEqual(_no_proxy_request(url + "?q=" + "d" * 201, headers=headers)[0], 400)
+        self.assertEqual(search("FAILED export")[0]["qa"], "qa-1")
+        self.assertEqual(search("ValueError expected")[0]["qa"], "qa-1")
+        self.assertEqual(search("tests/test_export.py")[0]["qa"], "qa-1")
+        self.assertEqual(search("passed export")[0]["qa"], "qa-2")
+        for query in ("totals triage", "app/export.py", "app/totals.py"):
+            result = search(query)
+            self.assertEqual(result[0]["run"]["run_id"], rid)
+            self.assertNotIn("qa", result[0])
+        self.assertEqual(search("secret untracked"), [])
+        self.assertEqual(search("unfound"), [])
+
     def test_ui_keeps_safety_controls_outside_settings(self) -> None:
         code, html = _no_proxy_request(f"{self.base}/")
         self.assertEqual(code, 200)

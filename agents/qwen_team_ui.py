@@ -136,12 +136,12 @@ def _read_run_object(path: Path, limit: int = 2_000_000) -> dict[str, Any]:
             data = stream.read(limit + 1)
         result = json.loads(data) if len(data) <= limit else {}
         return result if isinstance(result, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return {}
 
 
-def _qa_reports(run_dir: Path) -> list[dict[str, Any]]:
-    def normalize(data: dict[str, Any], label: str, post_codex: bool = False) -> dict[str, Any]:
+def _qa_reports(run_dir: Path, *, max_bytes: int = 2_000_000) -> list[dict[str, Any]]:
+    def normalize(data: dict[str, Any], label: str, key: str, post_codex: bool = False) -> dict[str, Any]:
         evidence = data.get("test_evidence")
         if not isinstance(evidence, dict):
             evidence = {}
@@ -156,9 +156,14 @@ def _qa_reports(run_dir: Path) -> list[dict[str, Any]]:
         )
         raw_output = str(data.get("validation_output" if post_codex else "error_output") or "")
         reason = str(evidence.get("reason") or "") if status == "unverified" else ""
+        files = data.get("new_test_files")
+        if not isinstance(files, list):
+            files = []
         return {
+            "key": key,
             "label": label,
             "status": status,
+            "files": [file[:300] for file in files[:30] if isinstance(file, str)],
             "model": str(data.get("model") or "")[:150],
             "runner": str(evidence.get("runner_detected") or "")[:70],
             "verified_count": verified_count if status == "verified" else 0,
@@ -168,18 +173,18 @@ def _qa_reports(run_dir: Path) -> list[dict[str, Any]]:
         }
 
     reports = []
-    codex = _read_run_object(run_dir / "codex_result.json")
+    codex = _read_run_object(run_dir / "codex_result.json", max_bytes)
     if codex and "verification_status" in codex:
-        reports.append(normalize(codex, "After Codex", post_codex=True))
+        reports.append(normalize(codex, "After Codex", "post-codex", post_codex=True))
     attempts = []
     for path in run_dir.glob("test_report_attempt_*.json"):
         match = re.fullmatch(r"test_report_attempt_([0-9]{1,8})\.json", path.name)
         if match:
             attempts.append((int(match.group(1)), path))
     for attempt, path in sorted(attempts, reverse=True)[:8]:
-        report = _read_run_object(path)
+        report = _read_run_object(path, max_bytes)
         if report:
-            reports.append(normalize(report, f"QA attempt {attempt}"))
+            reports.append(normalize(report, f"QA attempt {attempt}", f"qa-{attempt}"))
     return reports
 
 
@@ -201,6 +206,89 @@ def _audit_tail(path: Path) -> list[dict[str, Any]]:
         if isinstance(event, dict):
             result.append(event)
     return result
+
+
+def _search_recent_runs(recent_path: Path, query: str) -> list[dict[str, Any]]:
+    """Search only recorded recent runs and bounded, local QA/plan artifacts."""
+    terms = query.casefold().split()
+    if not terms:
+        return []
+    try:
+        with recent_path.open("rb") as stream:
+            data = stream.read(512_001)
+        runs = json.loads(data) if len(data) <= 512_000 else []
+    except (OSError, ValueError):
+        return []
+    if not isinstance(runs, list):
+        return []
+
+    def matches(*fields: Any) -> bool:
+        haystack = " ".join(str(field or "") for field in fields).casefold()
+        return all(term in haystack for term in terms)
+
+    def snippet(value: str) -> str:
+        value = " ".join(value.split())
+        folded = value.casefold()
+        offsets = [folded.find(term) for term in terms if term in folded]
+        start = max(0, min(offsets) - 30) if offsets else 0
+        return ("…" if start else "") + value[start:start + 135] + (
+            "…" if start + 135 < len(value) else ""
+        )
+
+    qa_hits: list[dict[str, Any]] = []
+    run_hits: list[dict[str, Any]] = []
+    for run in runs[:20]:
+        if not isinstance(run, dict) or not isinstance(run.get("repo_dir"), str):
+            continue
+        try:
+            rid = qwen_team.validate_run_id(str(run.get("run_id") or ""))
+            repo = Path(run["repo_dir"])
+            if not repo.is_absolute() or qwen_agent.is_unc_path(str(repo)):
+                continue
+            # A linked .qwen-team tree must not make search leave this workspace.
+            repo = repo.resolve()
+            if qwen_agent.is_unc_path(str(repo)):
+                continue
+            run_dir = (repo / ".qwen-team" / "runs" / rid).resolve()
+            if not run_dir.is_relative_to(repo):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        metadata = [run.get(k) for k in ("task", "run_id", "branch", "stage", "status", "error")]
+        plan = _read_run_object(run_dir / "plan.json", 256_000)
+        files = plan.get("allowed_files", [])
+        files = " ".join(f for f in files[:100] if isinstance(f, str)) if isinstance(files, list) else ""
+        state = _read_run_object(run_dir / "state.json", 256_000)
+        timeline = state.get("timeline")
+        stages = " ".join(str(row.get("stage") or "") for row in timeline[-80:] if isinstance(row, dict)) if isinstance(timeline, list) else ""
+        signal = []
+        audit = run_dir / "audit.jsonl"
+        try:
+            events = _audit_tail(audit) if audit.resolve().parent == run_dir else []
+        except (OSError, RuntimeError, ValueError):
+            events = []
+        for event in events:
+            changes = event.get("files_changed")
+            if isinstance(changes, list):
+                signal.extend(x for x in changes[:30] if isinstance(x, str))
+        changed = " ".join(dict.fromkeys(signal))
+        for qa in _qa_reports(run_dir, max_bytes=256_000):
+            qa_text = " ".join([qa["reason"], qa["output"], *qa["files"]])
+            status = "passed" if qa["status"] == "verified" else qa["status"]
+            if matches(*metadata[:5], qa["label"], status, qa["model"], qa["runner"], qa_text):
+                if not matches(*metadata[:5]) or any(
+                    term in f'{qa["label"]} {status} {qa_text}'.casefold() for term in terms
+                ):
+                    qa_hits.append({
+                        "run": run, "qa": qa["key"], "label": f'{qa["label"]} · {status.capitalize()}',
+                        "snippet": snippet(qa_text),
+                    })
+        if matches(*metadata, stages, changed, files):
+            detail = str(run.get("error") or "")
+            if not matches(*metadata, stages):
+                detail = changed if matches(*metadata, stages, changed) else files
+            run_hits.append({"run": run, "label": "", "snippet": snippet(detail)})
+    return (qa_hits + run_hits)[:30]
 
 
 DASHBOARD_HTML = """<!doctype html>
@@ -257,6 +345,8 @@ DASHBOARD_HTML = """<!doctype html>
   .palette-list { display:grid; gap:2px; }
   .palette-row { width:100%; display:grid; grid-template-columns:17px minmax(0,1fr) auto; align-items:center; gap:9px; text-align:left; padding:7px 10px; font-weight:540; min-height:36px; }
   .palette-row .icon { width:15px; height:15px; color:var(--muted); }
+  .palette-result-title { display:grid; min-width:0; gap:1px; }
+  .palette-result-hint { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .palette-row[aria-current="true"], .palette-row:focus-visible { background:#ececec; }
   .palette-footer { display:flex; align-items:center; gap:14px; color:var(--muted); border-top:1px solid #eeeeee; padding:10px 16px; font-size:12px; }
   .palette-footer > :last-child { margin-left:auto; white-space:nowrap; }
@@ -494,8 +584,8 @@ DASHBOARD_HTML = """<!doctype html>
 
 <dialog id="searchDialog" aria-label="Search">
   <header class="palette-head">
-    <label for="runSearch" class="sr-only">Search recent runs and actions</label>
-    <input id="runSearch" type="search" placeholder="Search" aria-controls="searchResults searchActions" autocomplete="off" oninput="renderSearchResults(true)"/>
+    <label for="runSearch" class="sr-only">Search runs, QA evidence, files, and actions</label>
+    <input id="runSearch" type="search" placeholder="Search runs, QA, files..." maxlength="200" aria-controls="searchResults searchActions" autocomplete="off" oninput="renderSearchResults(true)"/>
     <form method="dialog"><button class="quiet" aria-label="Close search" type="submit">&times;</button></form>
   </header>
   <div class="palette-body">
@@ -979,6 +1069,10 @@ const paletteDialog = document.getElementById('searchDialog');
 const paletteInput = document.getElementById('runSearch');
 const paletteActions = Array.from(document.querySelectorAll('[data-palette-action]'));
 let paletteIndex = 0;
+let searchTimer;
+let searchVersion = 0;
+let paletteSearch = null;
+let pendingQaTarget = null;
 function openSearch() {
   if (!paletteDialog.open) paletteDialog.showModal();
   paletteInput.value = '';
@@ -1011,11 +1105,43 @@ function relativeRunTime(run) {
 function renderSearchResults(reset = false) {
   if (reset) paletteIndex = 0;
   const filter = paletteInput.value.trim().toLowerCase();
-  renderRunList('searchResults', filter, true);
+  const heading = document.getElementById('searchRecentsTitle');
+  if (!filter) {
+    ++searchVersion;
+    clearTimeout(searchTimer);
+    paletteSearch = null;
+    heading.textContent = 'Recents';
+    renderRunList('searchResults', '', true);
+  } else {
+    heading.textContent = 'Results';
+    if (!paletteSearch || paletteSearch.filter !== filter) {
+      const version = ++searchVersion;
+      clearTimeout(searchTimer);
+      paletteSearch = {filter, results:null};
+      searchTimer = setTimeout(async () => {
+        try {
+          const result = await api('GET', '/api/run-search?q=' + encodeURIComponent(filter));
+          if (searchVersion !== version || !paletteDialog.open) return;
+          paletteSearch.results = result.matches;
+          renderSearchResults();
+        } catch (error) {
+          if (searchVersion !== version || !paletteDialog.open) return;
+          paletteSearch = {filter, results:[], unavailable:true};
+          renderSearchResults();
+        }
+      }, 130);
+    }
+    renderRunList('searchResults', filter, true, paletteSearch.results, paletteSearch.unavailable);
+  }
   for (const button of paletteActions) button.hidden = !button.dataset.paletteAction.toLowerCase().includes(filter);
   document.getElementById('searchActionsSection').hidden = paletteActions.every(button => button.hidden);
   markPalette(paletteIndex);
 }
+paletteDialog.addEventListener('close', () => {
+  ++searchVersion;
+  clearTimeout(searchTimer);
+  paletteSearch = null;
+});
 for (const button of paletteActions) {
   button.addEventListener('click', () => {
     paletteDialog.close();
@@ -1049,25 +1175,28 @@ function renderRuns() {
   renderRunList('runsBody', '');
   if (paletteDialog.open) renderSearchResults();
 }
-function renderRunList(containerId, filter, palette = false) {
-  const matching = recentRuns.filter(r =>
-    [r.task, r.run_id, r.branch, r.stage, r.status].some(s => String(s || '').toLowerCase().includes(filter))
-  );
+function renderRunList(containerId, filter, palette = false, results = null, unavailable = false) {
+  const matching = results || recentRuns.filter(r => {
+    const haystack = [r.task, r.run_id, r.branch, r.stage, r.status].join(' ').toLowerCase();
+    return filter.split(/\\s+/).every(term => haystack.includes(term));
+  }).map(run => ({run}));
   const container = document.getElementById(containerId);
   const focusedId = container.contains(document.activeElement) ? document.activeElement.dataset.runId : '';
   container.replaceChildren();
   if (!matching.length) {
     const empty = document.createElement('p');
     empty.className = 'empty';
-    empty.textContent = filter ? 'No matching runs' : 'No runs yet';
+    empty.textContent = unavailable ? 'Search unavailable. Try again.'
+      : filter ? (results === null ? 'Searching local run evidence...' : 'No matching runs or QA evidence') : 'No runs yet';
     container.appendChild(empty);
     return;
   }
-  for (const r of matching) {
+  for (const hit of matching) {
+    const r = hit.run;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = palette ? 'quiet palette-row' : 'quiet';
-    button.dataset.runId = r.run_id || '';
+    button.dataset.runId = [r.run_id || '', hit.qa].filter(Boolean).join(':');
     if (!palette && activeRun && activeRun.run_id === r.run_id) button.setAttribute('aria-current', 'true');
     const label = document.createElement('span');
     label.className = 'history-title';
@@ -1088,14 +1217,23 @@ function renderRunList(containerId, filter, palette = false) {
       path.setAttribute('stroke-width', '1.5');
       icon.appendChild(path);
       meta.textContent = relativeRunTime(r);
-      button.append(icon, label, meta);
+      const title = document.createElement('span');
+      title.className = 'palette-result-title';
+      title.appendChild(label);
+      if (hit.label || hit.snippet) {
+        const hint = document.createElement('span');
+        hint.className = 'history-meta palette-result-hint';
+        hint.textContent = [hit.label, hit.snippet].filter(Boolean).join(' · ');
+        title.appendChild(hint);
+      }
+      button.append(icon, title, meta);
     } else button.append(label, meta);
     button.addEventListener('click', () => {
       if (containerId === 'searchResults') document.getElementById('searchDialog').close();
-      inspectRun(r);
+      inspectRun(r, true, hit.qa);
     });
     container.appendChild(button);
-    if (focusedId && focusedId === r.run_id) button.focus({preventScroll:true});
+    if (focusedId && focusedId === button.dataset.runId) button.focus({preventScroll:true});
   }
 }
 async function pollStatus() {
@@ -1433,6 +1571,7 @@ function renderQaReports(data) {
   for (const [index, report] of entries.entries()) {
     const card = document.createElement('details');
     card.className = 'qa-card';
+    card.dataset.qaKey = report.key || '';
     card.open = index === 0;
     const heading = document.createElement('summary');
     const status = {verified:'Passed', failed:'Failed', unverified:'Unverified'}[report.status] || 'Not recorded';
@@ -1456,7 +1595,8 @@ function renderQaReports(data) {
     container.appendChild(card);
   }
 }
-async function inspectRun(run, reveal = true) {
+async function inspectRun(run, reveal = true, qa = null) {
+  if (reveal) pendingQaTarget = qa ? {run:run.run_id, key:qa} : null;
   const ticket = ++detailRequest;
   activeRun = run;
   renderRuns();
@@ -1487,6 +1627,16 @@ async function inspectRun(run, reveal = true) {
     if (ticket !== detailRequest) return;
     renderRunTimeline(run, res);
     renderQaReports(res);
+    if (pendingQaTarget?.run === run.run_id && !runPanel.hidden) {
+      const target = Array.from(document.querySelectorAll('#qaReports .qa-card'))
+        .find(card => card.dataset.qaKey === pendingQaTarget.key);
+      pendingQaTarget = null;
+      if (target) {
+        target.open = true;
+        target.scrollIntoView({block:'nearest'});
+        target.querySelector('summary').focus({preventScroll:true});
+      }
+    }
     // Keep evidence in its own readable card instead of duplicating its output here.
     const {qa_reports, ...technical} = res;
     out.textContent = JSON.stringify(technical, null, 2);
@@ -1840,6 +1990,17 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     "recent_runs": recent,
                 },
             )
+            return
+
+        if parsed.path == "/api/run-search":
+            if not self._has_valid_token():
+                self._send_json(403, {"error": "Invalid or missing X-Qwen-Token"})
+                return
+            query = (qs.get("q") or [""])[0].strip()
+            if len(query) > 200:
+                self._send_json(400, {"error": "Search query is too long"})
+                return
+            self._send_json(200, {"matches": _search_recent_runs(self.server.recent_runs_path, query)})
             return
 
         if parsed.path.startswith("/api/runs/"):
