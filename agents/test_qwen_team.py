@@ -330,6 +330,10 @@ class TestQwenTeamPipeline(unittest.TestCase):
         def fake_run_tree(cmd: Any, **kwargs: Any) -> dict[str, Any]:
             if isinstance(cmd, list) and cmd and "codex" in str(cmd[0]).lower():
                 codex_cmds.append(cmd)
+                output = Path(cmd[cmd.index("--output-last-message") + 1])
+                output.write_text(json.dumps({"summary": "fixture edit", "edits": [
+                    {"path": "src/app.py", "content": "# fixture patch\ndef add(a, b):\n    return a + b\n"},
+                ]}), encoding="utf-8")
                 return {"exit_code": 0, "stdout": "codex ok", "stderr": "", "timed_out": False}
             return real_run_tree(cmd, **kwargs)
 
@@ -363,6 +367,8 @@ class TestQwenTeamPipeline(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--ask-for-approval") + 1], "never")
         self.assertIn("--ephemeral", cmd)
         self.assertNotIn("--add-dir", cmd)
+        self.assertEqual(cmd[cmd.index("--sandbox") + 1], "read-only")
+        self.assertIn("--output-schema", cmd)
         self.assertIn('forced_login_method="chatgpt"', cmd)
         self.assertNotIn("--full-auto", cmd)
         self.assertIn("-m", cmd)
@@ -605,6 +611,10 @@ class TestQwenTeamPipeline(unittest.TestCase):
 
         def fake_run_tree(cmd: Any, **kwargs: Any) -> dict[str, Any]:
             if isinstance(cmd, list) and cmd and "codex" in str(cmd[0]).lower():
+                output = Path(cmd[cmd.index("--output-last-message") + 1])
+                output.write_text(json.dumps({"summary": "fixture edit", "edits": [
+                    {"path": "src/app.py", "content": "# fixture patch\ndef add(a, b):\n    return a + b\n"},
+                ]}), encoding="utf-8")
                 return {"exit_code": 0, "stdout": "codex ok", "stderr": "", "timed_out": False}
             return real_run_tree(cmd, **kwargs)
 
@@ -773,6 +783,10 @@ class TestQwenTeamPipeline(unittest.TestCase):
 
         def fake_run_tree(cmd: Any, **kwargs: Any) -> dict[str, Any]:
             if isinstance(cmd, list) and cmd and "codex" in str(cmd[0]).lower():
+                output = Path(cmd[cmd.index("--output-last-message") + 1])
+                output.write_text(json.dumps({"summary": "fixture edit", "edits": [
+                    {"path": "src/app.py", "content": "# fixture patch\ndef add(a, b):\n    return a + b\n"},
+                ]}), encoding="utf-8")
                 return {"exit_code": 0, "stdout": "codex done", "stderr": "", "timed_out": False}
             if isinstance(cmd, list) and cmd and "pytest" in str(cmd[0]).lower():
                 return {"exit_code": 0, "stdout": "collected 0 items\nno tests ran in 0.01s", "stderr": "", "timed_out": False}
@@ -790,6 +804,8 @@ class TestQwenTeamPipeline(unittest.TestCase):
             ),
             mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
             mock.patch.object(qwen_team, "codex_chatgpt_auth", return_value=True),
+            mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": True}),
+            mock.patch.object(qwen_team.qwen_readiness, "check_test_runtime", return_value=None),
             mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
             mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock2,
         ):

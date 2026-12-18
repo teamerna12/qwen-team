@@ -817,6 +817,7 @@ DASHBOARD_HTML = """<!doctype html>
     <section class="settings-group">
       <h3>Cloud Codex &amp; publishing</h3>
       <div class="hint">Both are off by default and apply only when enabled for a run.</div>
+      <p class="hint">Codex receives only approved tracked text files from the selected repository. Qwen applies the proposed patch to the run worktree and validates it offline in Docker.</p>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
       <div>
         <label for="codexModelInput">Codex Model</label>
@@ -1060,7 +1061,7 @@ function updateComposerHints() {
   const effort = document.getElementById('codexEffortSelect').value;
   const cloudChip = document.getElementById('codexChip');
   cloudChip.toggleAttribute('data-off', !codex);
-  cloudChip.title = codex ? 'Cloud Codex can be used for escalation' : 'Cloud Codex is disabled for this run';
+  cloudChip.title = codex ? 'Cloud Codex can propose scoped patches for this repository' : 'Cloud Codex is disabled for this run';
   cloudChip.querySelector('.model-value').textContent = codex
     ? (codexModel.value || 'Configured default') + (effort ? ' / ' + effort : '')
     : 'Off';
