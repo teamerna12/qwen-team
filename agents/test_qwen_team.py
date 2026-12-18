@@ -1333,6 +1333,9 @@ class TestWebUISecurity(unittest.TestCase):
         for chip in ("planner", "coder", "tester", "reviewer", "codex"):
             self.assertIn(f'id="{chip}Chip"', main)
         self.assertIn('aria-label="Models for this run"', main)
+        self.assertIn('aria-controls="runPanel" aria-expanded="false"', main)
+        self.assertNotIn('id="detailCard"', main.split('</main>', 1)[0])
+        self.assertIn('<aside id="runPanel" class="run-inspector"', main.split('</main>', 1)[1])
         self.assertIn('id="codexChip" onclick="openSettings(\'enableCodexChk\')" data-off', main)
         for control in ('id="cwdInput"', 'id="qwenCoder"', 'id="sandboxForm"', 'id="enableCodexChk"', 'id="enablePrChk"'):
             self.assertIn(control, settings)

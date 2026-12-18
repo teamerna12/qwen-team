@@ -257,6 +257,8 @@ DASHBOARD_HTML = """<!doctype html>
   .workspace { min-width:0; }
   .topbar { min-height:55px; display:flex; gap:10px; align-items:center; justify-content:space-between; padding:10px 22px; }
   .topbar .row { margin:0; justify-content:flex-end; }
+  .detail-toggle { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
+  .detail-toggle[aria-expanded="true"] { background:#ededed; }
   .runtime-mini { display:flex; align-items:center; gap:7px; color:var(--muted); font-size:12px; }
   .dot { width:7px; height:7px; border-radius:100%; background:#888; }
   .dot.ok { background:#408263; }
@@ -297,7 +299,18 @@ DASHBOARD_HTML = """<!doctype html>
   .pill.ok { background:#e9f4ed; color:var(--ok); }
   .pill.err { background:#f9e9e9; color:var(--err); }
   .pill.warn { background:#fff3e2; color:var(--warn); }
-  #detailCard { margin-top:24px; padding:15px; border:1px solid var(--border); background:var(--paper); border-radius:13px; }
+  .work-layout { display:grid; grid-template-columns:minmax(0,1fr); align-items:start; }
+  .work-layout.details-open { grid-template-columns:minmax(0,1fr) clamp(340px,32vw,470px); }
+  .run-inspector { position:sticky; top:0; height:calc(100dvh - 55px); min-width:0; display:grid; grid-template-rows:auto minmax(0,1fr); background:var(--paper); border-left:1px solid var(--border); }
+  .inspector-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 13px 10px 17px; border-bottom:1px solid var(--border); }
+  .inspector-bar h2 { font-size:14px; }
+  .inspector-scroll { min-width:0; overflow:auto; overscroll-behavior:contain; padding:14px 16px 22px; }
+  #detailHeading { overflow-wrap:anywhere; }
+  .inspector-scroll .hint { overflow-wrap:anywhere; }
+  @media (max-width:1050px) {
+    .work-layout.details-open { grid-template-columns:minmax(0,1fr); }
+    .run-inspector { position:fixed; z-index:5; inset:0 0 0 auto; width:min(435px,100%); height:100dvh; box-shadow:-12px 0 32px #1112; }
+  }
   .detail-head, .settings-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   h2 { margin:0; font-size:17px; letter-spacing:-.02em; }
   .run-section { margin:16px 0; }
@@ -345,7 +358,7 @@ DASHBOARD_HTML = """<!doctype html>
     .nav button { width:auto; }
     .history-head { padding-top:7px; }
     .history { grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr)); }
-    .topbar { padding:10px 12px; }
+    .topbar { padding:10px 12px; flex-wrap:wrap; }
     main { margin:35px auto; width:calc(100% - 28px); }
     .runtime-mini { max-width:115px; }
   }
@@ -372,8 +385,12 @@ DASHBOARD_HTML = """<!doctype html>
         <span id="stopBadge" class="pill ok">STOP: OFF</span>
         <button type="button" class="danger" onclick="setStop(true)">Emergency STOP</button>
         <button id="clearStopButton" type="button" class="secondary" onclick="setStop(false)" hidden>Clear STOP</button>
+        <button id="runPanelToggle" type="button" class="secondary detail-toggle" aria-controls="runPanel" aria-expanded="false">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/></svg>Run details
+        </button>
       </div>
     </header>
+    <div class="work-layout" id="workLayout">
     <main>
       <section class="intro" aria-labelledby="composerTitle">
         <div class="eyebrow">Local coding workspace</div>
@@ -401,8 +418,18 @@ DASHBOARD_HTML = """<!doctype html>
       <p id="startAvailability" class="message" role="status">Checking dashboard status...</p>
       <p id="modeSummary" class="hint mode">Local only &middot; No GitHub push or PR</p>
       <p id="launchMsg" class="message" role="status"></p>
+    </main>
+    <aside id="runPanel" class="run-inspector" aria-labelledby="runPanelTitle" hidden>
+      <header class="inspector-bar">
+        <h2 id="runPanelTitle">Run details</h2>
+        <button id="collapseRunPanel" type="button" class="quiet" aria-label="Collapse run details" title="Collapse run details">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m8 7 5 5-5 5m6-10 5 5-5 5"/></svg>
+        </button>
+      </header>
+      <div id="runPanelScroll" class="inspector-scroll">
+      <p id="runPanelEmpty" class="hint">Select a run from Recent runs to see its timeline and QA evidence.</p>
       <section id="detailCard" aria-labelledby="detailHeading" hidden>
-        <div class="detail-head"><h2 id="detailHeading">Run details</h2><button type="button" class="quiet" onclick="closeRun()" aria-label="Close run details">&times;</button></div>
+        <h2 id="detailHeading" tabindex="-1">Run details</h2>
         <p id="detailSummary" class="hint"></p>
         <div class="row"><button id="resumeButton" class="secondary" type="button" hidden>Resume run</button></div>
         <p id="detailMessage" class="message" role="status"></p>
@@ -416,7 +443,9 @@ DASHBOARD_HTML = """<!doctype html>
         </section>
         <details><summary id="detailTitle">Technical details</summary><pre id="detailOut"></pre></details>
       </section>
-    </main>
+      </div>
+    </aside>
+    </div>
   </div>
 </div>
 
@@ -630,10 +659,28 @@ function updateComposerHints() {
     ? (codexModel.value || 'Configured default') + (effort ? ' / ' + effort : '')
     : 'Off';
 }
+const runPanel = document.getElementById('runPanel');
+const runPanelToggle = document.getElementById('runPanelToggle');
+const collapseRunPanel = document.getElementById('collapseRunPanel');
+function setRunPanel(open, moveFocus = false) {
+  runPanel.hidden = !open;
+  document.getElementById('workLayout').classList.toggle('details-open', open);
+  runPanelToggle.setAttribute('aria-expanded', String(open));
+  if (moveFocus) (open ? collapseRunPanel : runPanelToggle).focus({preventScroll:true});
+}
+runPanelToggle.addEventListener('click', () => setRunPanel(runPanel.hidden, runPanel.hidden));
+collapseRunPanel.addEventListener('click', () => setRunPanel(false, true));
+runPanel.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  setRunPanel(false, true);
+});
 function closeRun() {
   detailRequest++;
   activeRun = null;
   document.getElementById('detailCard').hidden = true;
+  document.getElementById('runPanelEmpty').hidden = false;
+  setRunPanel(false);
   renderRuns();
   document.getElementById('taskInput').focus();
 }
@@ -1124,7 +1171,7 @@ function renderQaReports(data) {
     container.appendChild(card);
   }
 }
-async function inspectRun(run, scroll = true) {
+async function inspectRun(run, reveal = true) {
   const ticket = ++detailRequest;
   activeRun = run;
   renderRuns();
@@ -1132,7 +1179,9 @@ async function inspectRun(run, scroll = true) {
   const msg = document.getElementById('detailMessage');
   const resume = document.getElementById('resumeButton');
   card.hidden = false;
-  document.getElementById('detailHeading').textContent = run.task || run.run_id || 'Run details';
+  document.getElementById('runPanelEmpty').hidden = true;
+  const heading = document.getElementById('detailHeading');
+  heading.textContent = run.task || run.run_id || 'Run details';
   document.getElementById('detailTitle').textContent = 'Technical details / ' + run.run_id;
   document.getElementById('detailSummary').textContent = [run.status, run.stage, run.branch, run.error].filter(Boolean).join(' / ');
   const out = document.getElementById('detailOut');
@@ -1140,11 +1189,13 @@ async function inspectRun(run, scroll = true) {
   const canResume = ['paused', 'stopped'].includes(run.status);
   resume.hidden = !canResume;
   resume.onclick = canResume ? () => resumeRun(run) : null;
-  if (scroll) {
+  if (reveal) {
     out.textContent = 'Loading run details...';
     renderRunTimeline(run);
     renderQaReports();
-    card.scrollIntoView({block:'nearest'});
+    setRunPanel(true);
+    document.getElementById('runPanelScroll').scrollTop = 0;
+    heading.focus({preventScroll:true});
   }
   try {
     const res = await api('GET', '/api/runs/' + encodeURIComponent(run.run_id) + '?cwd=' + encodeURIComponent(run.repo_dir));
@@ -1156,7 +1207,7 @@ async function inspectRun(run, scroll = true) {
     out.textContent = JSON.stringify(technical, null, 2);
   } catch (e) {
     if (ticket !== detailRequest) return;
-    if (scroll) renderQaReports({});
+    if (reveal) renderQaReports({});
     out.textContent = ['starting', 'failed'].includes(run.status)
       ? 'No run artifacts are available yet.'
       : 'Could not read run artifacts: ' + e.message;
