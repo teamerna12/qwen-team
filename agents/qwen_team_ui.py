@@ -34,6 +34,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen_agent  # noqa: E402
 import qwen_team  # noqa: E402
+import qwen_run_changes  # noqa: E402
 import qwen_integrations  # noqa: E402
 import qwen_local_search  # noqa: E402
 import qwen_public_repo  # noqa: E402
@@ -413,6 +414,12 @@ DASHBOARD_HTML = """<!doctype html>
   .inspector-scroll { min-width:0; overflow:auto; overscroll-behavior:contain; padding:14px 16px 22px; }
   #detailHeading { overflow-wrap:anywhere; }
   .inspector-scroll .hint { overflow-wrap:anywhere; }
+  .run-detail-tabs { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--border); margin:12px 0; }
+  .run-detail-tabs button { padding:6px 9px; border-radius:7px 7px 0 0; }
+  .run-detail-tabs [aria-selected="true"] { background:#ededed; border-bottom:2px solid var(--ink); }
+  .changes-diff { max-height:38vh; white-space:pre; }
+  .changes-review textarea { display:block; resize:vertical; min-height:58px; }
+  .changes-review p { white-space:pre-wrap; overflow-wrap:anywhere; }
   @media (max-width:1050px) {
     .work-layout.details-open { grid-template-columns:minmax(0,1fr); }
     .run-inspector { position:fixed; z-index:5; inset:0 0 0 auto; width:min(var(--right-width,400px),100%); height:100dvh; box-shadow:-12px 0 32px #1112; }
@@ -566,6 +573,11 @@ DASHBOARD_HTML = """<!doctype html>
         <p id="detailSummary" class="hint"></p>
         <div class="row"><button id="resumeButton" class="secondary" type="button" hidden>Resume run</button></div>
         <p id="detailMessage" class="message" role="status"></p>
+        <div class="run-detail-tabs" role="tablist" aria-label="Run detail views">
+          <button id="timelineTab" type="button" class="quiet" role="tab" aria-selected="true" aria-controls="timelineView">Timeline &amp; QA</button>
+          <button id="changesTab" type="button" class="quiet" role="tab" aria-selected="false" aria-controls="changesView" tabindex="-1">Changes</button>
+        </div>
+        <div id="timelineView" role="tabpanel" aria-labelledby="timelineTab">
         <section class="run-section" aria-labelledby="timelineHeading">
           <h3 id="timelineHeading">Run timeline</h3>
           <ol id="runTimeline" class="run-timeline"></ol>
@@ -575,6 +587,26 @@ DASHBOARD_HTML = """<!doctype html>
           <div id="qaReports"></div>
         </section>
         <details><summary id="detailTitle">Technical details</summary><pre id="detailOut"></pre></details>
+        </div>
+        <div id="changesView" role="tabpanel" aria-labelledby="changesTab" hidden>
+          <div class="row"><button id="refreshChanges" class="secondary" type="button">Refresh changes</button></div>
+          <p id="changesStatus" class="hint" role="status"></p>
+          <pre id="changesDiff" class="changes-diff" aria-label="Git diff" tabindex="0" hidden></pre>
+          <div class="changes-review">
+            <p id="lastLocalReview" class="hint" hidden></p>
+            <p class="hint">Review decisions are local. Approving does not push changes or open a pull request.</p>
+            <label for="localReviewNote">Review note (required when requesting changes)</label>
+            <textarea id="localReviewNote" rows="2" maxlength="2000"></textarea>
+            <div class="row">
+              <button id="approveLocalChanges" class="secondary" type="button" disabled>Approve changes</button>
+              <button id="requestLocalChanges" class="secondary" type="button" disabled>Request changes</button>
+            </div>
+            <div class="row">
+              <button id="publishReviewedDraft" type="button" hidden>Publish reviewed draft</button>
+            </div>
+            <p id="localReviewMessage" class="message" role="status"></p>
+          </div>
+        </div>
       </section>
       </div>
       <div class="pane-resize" id="resizeRunPanel" role="separator" aria-label="Run details width" aria-controls="runPanel" aria-orientation="vertical" tabindex="0" title="Drag or use arrow keys to resize. Double-click to reset."></div>
@@ -1622,6 +1654,166 @@ function renderQaReports(data) {
     container.appendChild(card);
   }
 }
+const changesControls = Object.fromEntries([
+  'timelineTab', 'changesTab', 'timelineView', 'changesView', 'refreshChanges',
+  'changesStatus', 'changesDiff', 'lastLocalReview', 'localReviewNote',
+  'approveLocalChanges', 'requestLocalChanges', 'publishReviewedDraft', 'localReviewMessage',
+].map(id => [id, document.getElementById(id)]));
+const {
+  timelineTab, changesTab, timelineView, changesView, refreshChanges, changesStatus, changesDiff,
+  lastLocalReview, localReviewNote, approveLocalChanges, requestLocalChanges, publishReviewedDraft, localReviewMessage,
+} = changesControls;
+let changesSnapshot = null;
+let changesTicket = 0;
+let pendingDecision = false;
+
+function setChangesControls() {
+  const ready = changesSnapshot?.decision_allowed && !pendingDecision;
+  approveLocalChanges.disabled = !ready;
+  requestLocalChanges.disabled = !ready;
+  refreshChanges.disabled = pendingDecision;
+  const approved = changesSnapshot?.review?.decision === 'approved';
+  publishReviewedDraft.hidden = !(approved && changesSnapshot?.publish_waiting && changesSnapshot?.decision_allowed);
+  publishReviewedDraft.disabled = pendingDecision;
+}
+function showReviewedSnapshot(result) {
+  lastLocalReview.hidden = !(result.review || result.review_stale);
+  if (result.review) {
+    const label = result.review.decision === 'approved' ? 'Approved' : 'Changes requested';
+    lastLocalReview.textContent = [label + ' locally', result.review.reviewed_at, result.review.note].filter(Boolean).join(' · ');
+  } else {
+    lastLocalReview.textContent = result.review_stale ? 'Previous decision is for a different snapshot.' : '';
+  }
+  setChangesControls();
+}
+function resetChangesView() {
+  changesTicket++;
+  changesSnapshot = null;
+  pendingDecision = false;
+  localReviewNote.value = '';
+  localReviewMessage.textContent = '';
+  changesStatus.textContent = '';
+  changesDiff.hidden = true;
+  changesDiff.textContent = '';
+  lastLocalReview.hidden = true;
+  setChangesControls();
+}
+async function loadChangesView() {
+  const run = activeRun;
+  if (!run) return;
+  const ticket = ++changesTicket;
+  changesSnapshot = null;
+  pendingDecision = false;
+  setChangesControls();
+  changesStatus.textContent = 'Loading the local Git diff...';
+  changesDiff.hidden = true;
+  lastLocalReview.hidden = true;
+  try {
+    const result = await api('GET', '/api/run-changes/' + encodeURIComponent(run.run_id));
+    if (ticket !== changesTicket) return;
+    changesSnapshot = result;
+    const caveats = [];
+    if (result.truncated) caveats.push('Preview capped at 240 KB.');
+    if (result.untracked_omitted) caveats.push('Untracked files are not shown.');
+    if (result.binary_omitted) caveats.push('Binary contents are not shown.');
+    if (result.non_utf8_omitted) caveats.push('Some bytes could not be rendered as text.');
+    if (!result.diff) caveats.push('No changes to display.');
+    if (result.diff && !result.decision_allowed) caveats.push('Review decisions require a complete text diff and a stopped or completed run.');
+    changesStatus.textContent = [result.source, result.commit ? result.commit.slice(0,12) : null, ...caveats].filter(Boolean).join(' · ');
+    changesDiff.textContent = result.diff;
+    changesDiff.hidden = !result.diff;
+    showReviewedSnapshot(result);
+  } catch (err) {
+    if (ticket === changesTicket) changesStatus.textContent = err.message;
+  }
+}
+function showRunDetailTab(changes, reconcile = true) {
+  timelineTab.setAttribute('aria-selected', String(!changes));
+  changesTab.setAttribute('aria-selected', String(changes));
+  timelineTab.tabIndex = changes ? -1 : 0;
+  changesTab.tabIndex = changes ? 0 : -1;
+  timelineView.hidden = changes;
+  changesView.hidden = !changes;
+  if (changes && reconcile) loadChangesView();
+}
+timelineTab.addEventListener('click', () => showRunDetailTab(false));
+changesTab.addEventListener('click', () => showRunDetailTab(true));
+for (const tab of [timelineTab, changesTab]) {
+  tab.addEventListener('keydown', event => {
+    if (!['ArrowRight','ArrowLeft','Home','End'].includes(event.key)) return;
+    event.preventDefault();
+    const changes = event.key === 'End' || (event.key !== 'Home' && tab === timelineTab);
+    showRunDetailTab(changes);
+    (changes ? changesTab : timelineTab).focus();
+  });
+}
+refreshChanges.addEventListener('click', () => {
+  localReviewMessage.textContent = '';
+  loadChangesView();
+});
+async function recordLocalReview(decision) {
+  const run = activeRun;
+  const snapshot = changesSnapshot;
+  if (!run || !snapshot?.decision_allowed || pendingDecision) return;
+  const note = localReviewNote.value.trim();
+  if (decision === 'changes_requested' && !note) {
+    localReviewMessage.textContent = 'Describe what you want changed.';
+    localReviewNote.focus();
+    return;
+  }
+  const ticket = changesTicket;
+  pendingDecision = true;
+  setChangesControls();
+  localReviewMessage.textContent = 'Saving local review...';
+  try {
+    const result = await api('POST', '/api/run-changes/' + encodeURIComponent(run.run_id) + '/review', {
+      decision, note, fingerprint: snapshot.fingerprint,
+    });
+    if (ticket !== changesTicket) return;
+    snapshot.review = result.review;
+    snapshot.review_stale = false;
+    localReviewMessage.textContent = decision === 'approved'
+      ? (snapshot.publish_waiting ? 'Approved locally. Publish separately if you want to send it to GitHub.' : 'Approved locally. Nothing was sent to GitHub.')
+      : 'Changes requested locally. No task or publish was started.';
+    localReviewNote.value = '';
+    showReviewedSnapshot(snapshot);
+  } catch (err) {
+    if (ticket === changesTicket) localReviewMessage.textContent = err.message;
+  } finally {
+    if (ticket === changesTicket) {
+      pendingDecision = false;
+      setChangesControls();
+    }
+  }
+}
+approveLocalChanges.addEventListener('click', () => recordLocalReview('approved'));
+requestLocalChanges.addEventListener('click', () => recordLocalReview('changes_requested'));
+publishReviewedDraft.addEventListener('click', async () => {
+  const run = activeRun;
+  const snapshot = changesSnapshot;
+  if (!run || !snapshot?.publish_waiting || !snapshot.decision_allowed || snapshot.review?.decision !== 'approved' || pendingDecision) return;
+  if (!window.confirm('Send this exact reviewed commit to GitHub and open a draft pull request?')) return;
+  const ticket = changesTicket;
+  pendingDecision = true;
+  setChangesControls();
+  try {
+    await api('POST', '/api/runs/' + encodeURIComponent(run.run_id) + '/publish', {
+      cwd: run.repo_dir, confirm_publish: true, revision: snapshot.fingerprint,
+    });
+    if (ticket !== changesTicket) return;
+    snapshot.publish_waiting = false;
+    localReviewMessage.textContent = 'Publication requested. Check the run status for its result.';
+    pollStatus();
+  } catch (err) {
+    if (ticket === changesTicket) localReviewMessage.textContent = err.message;
+  } finally {
+    if (ticket === changesTicket) {
+      pendingDecision = false;
+      setChangesControls();
+    }
+  }
+});
+
 async function inspectRun(run, reveal = true, qa = null) {
   if (reveal) pendingQaTarget = qa ? {run:run.run_id, key:qa} : null;
   const ticket = ++detailRequest;
@@ -1642,6 +1834,8 @@ async function inspectRun(run, reveal = true, qa = null) {
   resume.hidden = !canResume;
   resume.onclick = canResume ? () => resumeRun(run) : null;
   if (reveal) {
+    resetChangesView();
+    showRunDetailTab(false);
     out.textContent = 'Loading run details...';
     renderRunTimeline(run);
     renderQaReports();
@@ -2027,6 +2221,20 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path.startswith("/api/run-changes/"):
+            if not self._has_valid_token():
+                self._send_json(403, {"error": "Invalid or missing X-Qwen-Token"})
+                return
+            run_id = urllib.parse.unquote(parsed.path[len("/api/run-changes/"):])
+            try:
+                preview, _ = qwen_run_changes.preview(self.server.recent_runs_path, run_id)
+                self._send_json(200, preview)
+            except LookupError as exc:
+                self._send_json(404, {"error": str(exc)})
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
         if parsed.path == "/api/run-search":
             if not self._has_valid_token():
                 self._send_json(403, {"error": "Invalid or missing X-Qwen-Token"})
@@ -2080,6 +2288,23 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         if not ok:
             return
         parsed = urllib.parse.urlparse(self.path)
+
+        if parsed.path.startswith("/api/run-changes/") and parsed.path.endswith("/review"):
+            run_id = urllib.parse.unquote(parsed.path[len("/api/run-changes/"):-len("/review")])
+            with self.server.launch_lock:
+                if self._is_busy():
+                    self._send_json(409, {"error": "Wait for the active run before saving a review."})
+                    return
+                try:
+                    review = qwen_run_changes.save_decision(self.server.recent_runs_path, run_id, body)
+                    self._send_json(200, {"review": review})
+                except LookupError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self._send_json(409, {"error": str(exc)})
+                except (OSError, ValueError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+            return
 
         if parsed.path == "/api/tools/code":
             try:
