@@ -814,7 +814,7 @@ function renderIntegrations() {
   }
   for (const entry of entries) {
     const card = toolNode('details','','tools-entry');
-    card.appendChild(toolNode('summary', entry.title + (entry.available ? ' · Ready' : ' · Off or not configured')));
+    card.appendChild(toolNode('summary', entry.title + (entry.available ? ' · Configured' : ' · Off or not configured')));
     card.appendChild(toolNode('p', entry.description, 'hint'));
     if (!entry.available) {
       card.appendChild(toolNode('p', entry.setup || 'Not configured on this host.', 'hint'));
@@ -1725,6 +1725,12 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         return fresh
 
 
+def _pipeline_environment() -> dict[str, str]:
+    """Keep manual integration opt-ins and the dashboard's token out of run children."""
+    blocked = {qwen_integrations.GITHUB_TOKEN_ENV, "QWEN_GITHUB_MCP_ENABLED", "QWEN_SEARXNG_ENABLED"}
+    return {k: v for k, v in os.environ.items() if k.upper() not in blocked}
+
+
 class QwenTeamUIHandler(BaseHTTPRequestHandler):
     server: QwenTeamUIServer
 
@@ -2220,7 +2226,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     },
                     recent_path=self.server.recent_runs_path,
                 )
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=_pipeline_environment())
                 self.server.active_proc = proc
                 threading.Thread(
                     target=self._watch_launched_run,
@@ -2256,7 +2262,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     return
                 py = qwen_team.resolve_python_exe()
                 cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "resume", "--run-id", run_id, "--cwd", cwd]
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=_pipeline_environment())
                 self.server.active_proc = proc
                 self._send_json(202, {"run_id": run_id, "pid": proc.pid, "status": "resumed"})
             return
@@ -2281,7 +2287,7 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     cmd.append("--enable-pr")
                 else:
                     cmd.append("--no-pr")
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=_pipeline_environment())
                 self.server.active_proc = proc
                 self._send_json(202, {"pid": proc.pid, "status": "queue_launched"})
             return

@@ -1,8 +1,8 @@
 from pathlib import Path
 import json
+import os
 import tempfile
 import unittest
-import urllib.request
 import threading
 from unittest import mock
 
@@ -39,6 +39,15 @@ class TestWorkspaceTools(unittest.TestCase):
 
 
 class TestToolsHttp(unittest.TestCase):
+    def test_pipeline_child_does_not_inherit_integrations(self):
+        with mock.patch.dict(os.environ, {
+            "QWEN_GITHUB_MCP_TOKEN":"demo-token",
+            "QWEN_GITHUB_MCP_ENABLED":"1",
+            "QWEN_SEARXNG_ENABLED":"1",
+        }):
+            self.assertFalse({"QWEN_GITHUB_MCP_TOKEN", "QWEN_GITHUB_MCP_ENABLED", "QWEN_SEARXNG_ENABLED"}
+                             & qwen_team_ui._pipeline_environment().keys())
+
     def test_catalog_token_and_lookup_require_explicit_consent(self):
         srv = qwen_team_ui.create_server(host="127.0.0.1", port=0, token="unit-test-only")
         base = "http://127.0.0.1:" + str(srv.server_address[1])

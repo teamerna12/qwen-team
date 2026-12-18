@@ -28,8 +28,11 @@ def search_tracked_code(cwd: Any, query: Any) -> dict[str, Any]:
     git = shutil.which("git")
     if not git or not Path(git).is_absolute() or Path(git).resolve().is_relative_to(repo):
         raise ValueError("A Git installation outside the selected workspace is required.")
-    argv = [git, "--no-pager", "grep", "-I", "-n", "-z", "-F", "-m", "2", "--no-textconv", "-e", query, "--"]
-    env = {k:v for k,v in os.environ.items() if not k.upper().startswith("GIT_")}
+    argv = [git, "--no-pager", "-c", "core.fsmonitor=false", "grep",
+            "-I", "-n", "-z", "-F", "-m", "2", "--no-textconv", "-e", query, "--"]
+    env_keys = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME",
+                "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LANG", "LC_ALL"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in env_keys}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     try:
         p = subprocess.Popen(
