@@ -40,6 +40,7 @@ import qwen_run_changes  # noqa: E402
 import qwen_integrations  # noqa: E402
 import qwen_local_search  # noqa: E402
 import qwen_public_repo  # noqa: E402
+import qwen_performance  # noqa: E402
 
 
 LLAMA_SWAP_CONFIG = qwen_team.ROOT_DIR / "llama-swap.yaml"
@@ -463,6 +464,17 @@ DASHBOARD_HTML = """<!doctype html>
   .settings-body { padding:5px 20px 16px; }
   .settings-group { padding:12px 0; border-bottom:1px solid var(--border); min-width:0; }
   .settings-group:last-child { border:0; }
+  #performanceDialog { width:min(1000px, calc(100vw - 28px)); }
+  .perf-body { padding:10px 18px 18px; }
+  .perf-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr)); gap:10px; }
+  .perf-card { padding:10px; min-width:0; border:1px solid var(--border); border-radius:9px; }
+  .perf-card h3 { font-size:13px; margin:0 0 4px; }
+  .perf-card strong { font-size:16px; }
+  .perf-card p { margin:4px 0 0; }
+  .perf-card svg { display:block; width:100%; height:56px; margin-top:7px; background:#f8f8fb; border:1px solid var(--border); }
+  .perf-gridlines { fill:none; stroke:#e3e3e8; stroke-width:1; }
+  .perf-line { fill:none; stroke:#6450a3; stroke-width:1.5; vector-effect:non-scaling-stroke; }
+  .perf-point { fill:#6450a3; }
   #toolsDialog { width:min(760px, calc(100vw - 28px)); }
   .tools-content { padding:10px 18px 18px; }
   .tools-content form { padding:12px 0 14px; border-bottom:1px solid var(--border); }
@@ -525,6 +537,7 @@ DASHBOARD_HTML = """<!doctype html>
       <button id="settingsButton" class="quiet" type="button" onclick="openSettings()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 3h4l.5 3 2.4 1.4 2.8-1 2 3.5-2.3 2v2.7l2.3 2-2 3.5-2.8-1-2.4 1.4-.5 2.5h-4l-.5-2.5-2.4-1.4-2.8 1-2-3.5 2.3-2v-2.7l-2.3-2 2-3.5 2.8 1L9.5 6z" transform="translate(0 -1)"/><circle cx="12" cy="12" r="3"/></svg>Settings</button>
       <button id="toolsButton" class="quiet" type="button" onclick="openTools()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"/></svg>Tools</button>
       <button id="queueButton" class="quiet" type="button" aria-haspopup="dialog" aria-controls="queueDialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span id="queueTitle">GPU queue</span></button>
+      <button id="performanceButton" class="quiet" type="button" aria-haspopup="dialog" aria-controls="performanceDialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 19h18M4 14l5-5 4 4 6-7"/></svg>Performance</button>
     </nav>
     <div class="history-head" id="historyTitle">Recent runs</div>
     <div id="runsBody" class="history" aria-labelledby="historyTitle"><p class="empty">No runs yet</p></div>
@@ -712,6 +725,18 @@ DASHBOARD_HTML = """<!doctype html>
       <p id="queueMessage" class="message" role="status"></p>
       <p id="queueEmpty" class="hint" hidden>No queued jobs.</p>
       <div id="queueList"></div>
+  </div>
+</dialog>
+
+<dialog id="performanceDialog" aria-labelledby="performanceHeading">
+  <header class="settings-head">
+    <h2 id="performanceHeading">Performance</h2>
+    <form method="dialog"><button type="submit" class="quiet" aria-label="Close performance" autofocus>&times;</button></form>
+  </header>
+  <div class="perf-body">
+    <p class="hint" id="performanceStatus" role="status"></p>
+    <p class="hint">Live on this PC · last 60 seconds · sampling only while this window is open.</p>
+    <div class="perf-cards" id="performanceGrid"></div>
   </div>
 </dialog>
 
@@ -1573,6 +1598,113 @@ async function loadQwenModels() {
   }
   updateComposerHints();
 }
+
+const performanceDialog = document.getElementById('performanceDialog');
+const performanceStatus = document.getElementById('performanceStatus');
+const performanceGrid = document.getElementById('performanceGrid');
+const perfHistory = [];
+const perfPeriodMs = 3000;
+let perfTimer, perfSession = 0;
+const perfBytes = bytes => (bytes / 1073741824).toFixed(1) + ' GiB';
+const perfRate = bps => (bps * 8 / 1e6).toFixed(2) + ' Mbps';
+const diskRate = bps => (bps / 1048576).toFixed(2) + ' MiB/s';
+const percent = value => Math.round(value) + '%';
+const perfMetrics = [
+  ['GPU utilization', data => data.gpu?.[0]?.load, percent, 'NVIDIA compute / graphics', 100],
+  ['Dedicated VRAM', data => data.gpu?.[0]?.used_mib, (n, d) => perfBytes(n*1048576) + (d.gpu?.[0]?.total_mib ? ' / ' + perfBytes(d.gpu[0].total_mib*1048576) : ''), 'NVIDIA GPU', data => data.gpu?.[0]?.total_mib],
+  ['GPU temperature', data => data.gpu?.[0]?.temp, n => Math.round(n) + ' °C', 'NVIDIA GPU', 100],
+  ['Shared GPU memory', data => data.metrics?.shared_gpu, perfBytes, 'System RAM used by all Windows GPU adapters'],
+  ['CPU', data => data.metrics?.cpu, percent, 'Total processor utilization', 100],
+  ['System RAM', data => data.metrics?.ram_used, (n, d) => perfBytes(n) + (d.metrics?.ram_total ? ' / ' + perfBytes(d.metrics.ram_total) : ''), 'Physical memory', data => data.metrics?.ram_total],
+  ['Disk activity', data => data.metrics?.disk, percent, d => 'Read ' + formatPerf(d.metrics?.disk_read, diskRate) + ' · Write ' + formatPerf(d.metrics?.disk_write, diskRate), 100],
+  ['Network receive', data => data.metrics?.net_rx, perfRate, 'Total across Windows interfaces'],
+  ['Network send', data => data.metrics?.net_tx, perfRate, 'Total across Windows interfaces'],
+  ['Video encode', data => data.gpu?.[0]?.encode, percent, 'NVIDIA encoder', 100],
+  ['Video decode', data => data.gpu?.[0]?.decode, percent, 'NVIDIA decoder', 100],
+];
+function formatPerf(n, format, data) {
+  return Number.isFinite(n) ? format(n, data) : '—';
+}
+function svgPerf(tag, attrs) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  return node;
+}
+function paintPerformance(data) {
+  const latest = data.sampled_at;
+  const cards = [];
+  for (const [label, getter, format, detail, ceiling] of perfMetrics) {
+    const card = document.createElement('section');
+    card.className = 'perf-card';
+    const title = document.createElement('h3');
+    title.textContent = label;
+    const value = document.createElement('strong');
+    value.textContent = formatPerf(getter(data), format, data);
+    const description = document.createElement('p');
+    description.className = 'hint';
+    description.textContent = typeof detail === 'function' ? detail(data) : detail;
+    const graph = svgPerf('svg', {viewBox:'0 0 240 60', preserveAspectRatio:'none', 'aria-hidden':'true'});
+    graph.append(svgPerf('path', {class:'perf-gridlines', d:'M0 15H240 M0 30H240 M0 45H240 M60 0V60 M120 0V60 M180 0V60'}));
+    const configured = typeof ceiling === 'function' ? ceiling(data) : ceiling;
+    const max = Math.max(1, configured || 0, ...perfHistory.map(sample => getter(sample) ?? 0));
+    let points = '', previous = 0;
+    for (const sample of perfHistory) {
+      const n = getter(sample);
+      if (!Number.isFinite(n)) { previous = 0; continue; }
+      const x = Math.max(0, (sample.sampled_at - latest + 60) * 4);
+      const y = 57 - 54 * n / max;
+      if (!previous || sample.sampled_at - previous > 10) {
+        graph.append(svgPerf('circle', {class:'perf-point', cx:x, cy:y, r:1.8}));
+        points += 'M';
+      } else {
+        points += 'L';
+      }
+      points += x.toFixed(1) + ' ' + y.toFixed(1) + ' ';
+      previous = sample.sampled_at;
+    }
+    graph.append(svgPerf('path', {class:'perf-line', d:points}));
+    card.append(title, value, graph, description);
+    cards.push(card);
+  }
+  performanceGrid.replaceChildren(...cards);
+}
+async function refreshPerformance(session) {
+  try {
+    const data = await api('GET', '/api/performance');
+    if (session !== perfSession || !performanceDialog.open) return;
+    if (!data.available) {
+      performanceStatus.textContent = data.reason || 'No metrics available.';
+    } else {
+      const gpu = data.gpu?.[0];
+      const prefix = gpu ? gpu.name + (gpu.driver ? ' · Driver ' + gpu.driver : '') + ' · ' : '';
+      performanceStatus.textContent = prefix + 'Last updated ' + new Date(data.sampled_at * 1000).toLocaleTimeString();
+      if (perfHistory.at(-1)?.sampled_at !== data.sampled_at) {
+        perfHistory.push(data);
+        while (perfHistory.length > 1 && data.sampled_at - perfHistory[0].sampled_at > 60) perfHistory.shift();
+        paintPerformance(data);
+      }
+    }
+  } catch (error) {
+    if (session === perfSession && performanceDialog.open) performanceStatus.textContent = error.message;
+  } finally {
+    if (session === perfSession && performanceDialog.open) {
+      perfTimer = setTimeout(() => refreshPerformance(session), perfPeriodMs);
+    }
+  }
+}
+document.getElementById('performanceButton').addEventListener('click', () => {
+  if (performanceDialog.open) return;
+  performanceDialog.showModal();
+  performanceStatus.textContent = 'Collecting live metrics…';
+  perfHistory.length = 0;
+  performanceGrid.replaceChildren();
+  refreshPerformance(++perfSession);
+});
+performanceDialog.addEventListener('close', () => {
+  ++perfSession;
+  clearTimeout(perfTimer);
+});
+
 const queueDialog = document.getElementById('queueDialog');
 const queueList = document.getElementById('queueList');
 const queueControl = document.getElementById('queueControl');
@@ -2494,6 +2626,13 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 "__CODEX_MODEL_OPTIONS__", model_opts
             )
             self._send_html(200, html)
+            return
+
+        if parsed.path == "/api/performance":
+            if not self._has_valid_token() or self.client_address[0] not in ("127.0.0.1", "::1"):
+                self._send_json(403, {"error": "Performance is only available from the local dashboard."})
+                return
+            self._send_json(200, qwen_performance.snapshot())
             return
 
         if parsed.path == "/api/job-queue":
