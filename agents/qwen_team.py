@@ -35,6 +35,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen_agent  # noqa: E402
+import qwen_public_repo  # noqa: E402
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 POLICY_PATH = ROOT_DIR / "qwen-team-policy.json"
@@ -1029,6 +1030,7 @@ class RunContext:
     state: dict[str, Any] = dataclasses.field(default_factory=dict)
     started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
     stage_runtime: dict[str, str] = dataclasses.field(default_factory=dict, init=False)
+    public_repo_query: str = ""
 
     def audit(self, event: dict[str, Any]) -> None:
         rec = {"timestamp": _utc_now(), "run_id": self.run_id, **event}
@@ -1334,10 +1336,19 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
 
     profile, alias = _prewarm_role(ctx, "planner")
     ctx.stage_model(alias)
+    lookup = qwen_public_repo.approved_lookup(
+        ctx.public_repo_query,
+        lambda outcome, count: ctx.audit({
+            "stage": "plan", "tool": "SearchPublicGitHub",
+            "outcome": outcome, "result_count": count,
+        }),
+    ) if ctx.public_repo_query else None
     explore = qwen_agent.run_coding_task(
         task=(
             f"Inspect the repository (read-only) to understand files and tests relevant to this task:\n{ctx.task}\n\n"
             "Use ListFiles, Read, and Grep to verify real paths. Then call `done` with a concise inventory."
+            + (" If a public repository would help, call SearchPublicGitHub with no arguments and mention relevant links. "
+               "Do not copy third-party code without checking its license." if lookup else "")
         ),
         workspace_dir=str(ctx.workspace_dir),
         max_iterations=8,
@@ -1349,6 +1360,7 @@ def stage_plan(ctx: RunContext) -> dict[str, Any]:
         read_only=True,
         stop_check=ctx.should_stop,
         audit_hook=lambda ev: ctx.audit({"stage": "plan", "model": alias, **ev}),
+        **({"public_repo_lookup": lookup} if lookup else {}),
     )
     if explore.get("stopped"):
         ctx.check_stop_or_budget()
@@ -2353,7 +2365,9 @@ def run_pipeline(
     codex_model: str | None = None,
     codex_reasoning_effort: str | None = None,
     qwen_models: dict[str, str] | None = None,
+    public_repo_query: str | None = None,
 ) -> dict[str, Any]:
+    public_query = qwen_public_repo.validate_public_query(public_repo_query)
     if qwen_agent.is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir is blocked: {workspace_dir}")
     repo = Path(workspace_dir).resolve()
@@ -2427,6 +2441,7 @@ def run_pipeline(
             codex_model=valid_codex_model,
             codex_reasoning_effort=valid_codex_effort,
             stop_latch_path=stop_latch_path,
+            public_repo_query=public_query,
             state={
                 "run_id": rid,
                 "task": task,
@@ -2655,6 +2670,7 @@ def main() -> None:
     )
     p_run.add_argument("--codex-reasoning", default=None, choices=["low", "medium", "high", "xhigh"])
     p_run.add_argument("--qwen-models", help="JSON map of Qwen role overrides for this run")
+    p_run.add_argument("--public-repo-query", help="Approve this exact public GitHub query for one Planner lookup in this run")
     p_run.add_argument("--skip-doctor", action="store_true")
     p_run.add_argument("--json", action="store_true")
 
@@ -2741,6 +2757,7 @@ def main() -> None:
                 codex_model=args.codex_model,
                 codex_reasoning_effort=args.codex_reasoning,
                 qwen_models=json.loads(args.qwen_models) if args.qwen_models else None,
+                public_repo_query=args.public_repo_query,
             )
         except Exception as exc:
             print(json.dumps({"run_id": args.run_id, "status": "failed", "error": str(exc)}, indent=2, ensure_ascii=False))

@@ -7,3 +7,7 @@ Use **Search** to find recent runs or QA evidence; selecting a QA result opens t
 \`FindTool\` discovers tools already present in the local model runner. It respects the read-only tool list and does not make integrations callable in a model turn.
 
 The Tools icon is from Tabler Icons v3.36.1; license: [third_party/tabler-icons/LICENSE](third_party/tabler-icons/LICENSE).
+
+## Optional Planner search of public GitHub repositories
+
+In Settings → Public GitHub search, enter public keywords and explicitly approve them for the next run. During planning, Qwen may call `SearchPublicGitHub` with no arguments. The only outbound request uses the exact approved keywords (normalized spaces), plus a fixed public-only filter, sent to the official GitHub repository search API without a token. No files, prompts, model-generated keywords, account credentials, code retrieval, cloning, or repository writes are part of this tool. It returns at most five repositories (public links and minimal metadata), does not fetch their contents, and reuses one response if the tool is called again. It is off by default, is cleared after an accepted run, and does not send again when a run is resumed. Public API rate limits apply. The existing GitHub MCP and SearXNG integrations are separate.

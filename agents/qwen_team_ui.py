@@ -36,6 +36,7 @@ import qwen_agent  # noqa: E402
 import qwen_team  # noqa: E402
 import qwen_integrations  # noqa: E402
 import qwen_local_search  # noqa: E402
+import qwen_public_repo  # noqa: E402
 
 
 LLAMA_SWAP_CONFIG = qwen_team.ROOT_DIR / "llama-swap.yaml"
@@ -696,6 +697,15 @@ DASHBOARD_HTML = """<!doctype html>
       </details>
     </section>
     <section class="settings-group">
+      <details id="publicRepoSettings">
+        <summary>Public GitHub search</summary>
+        <p class="hint">Optional for this run. Planner can search public repository names and metadata once, using only the keywords you enter here. The task, files, and logs are not sent.</p>
+        <label for="publicRepoQuery">Public keywords (not company data)</label>
+        <input id="publicRepoQuery" maxlength="100" placeholder="Example: ripgrep" autocomplete="off">
+        <label><input type="checkbox" id="publicRepoConsent"> Allow Planner to send these keywords to GitHub once</label>
+      </details>
+    </section>
+    <section class="settings-group">
       <h3>Cloud Codex &amp; publishing</h3>
       <div class="hint">Both are off by default and apply only when enabled for a run.</div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
@@ -918,9 +928,11 @@ function openSettings(focusId) {
 function updateComposerHints() {
   const codex = document.getElementById('enableCodexChk').checked;
   const pr = document.getElementById('enablePrChk').checked;
+  const publicSearch = document.getElementById('publicRepoConsent').checked;
   document.getElementById('modeSummary').textContent =
-    (codex ? 'Cloud Codex enabled' : 'Local only') + ' / ' +
-    (pr ? 'GitHub push and Draft PR enabled' : 'No GitHub push or PR');
+    (codex ? 'Cloud Codex enabled' : publicSearch ? 'Local models' : 'Local only') + ' / ' +
+    (pr ? 'GitHub push and Draft PR enabled' : 'No GitHub push or PR') +
+    (publicSearch ? ' / Public GitHub search allowed once' : '');
   const repo = document.getElementById('cwdInput').value.trim();
   const repoChip = document.getElementById('repoChip');
   repoChip.textContent = 'Repository: ' + (repo || 'not set');
@@ -1059,7 +1071,13 @@ function closeRun() {
   renderRuns();
   document.getElementById('taskInput').focus();
 }
+function resetPublicRepoSearch() {
+  document.getElementById('publicRepoConsent').checked = false;
+  document.getElementById('publicRepoQuery').value = '';
+  updateComposerHints();
+}
 function newTask() {
+  resetPublicRepoSearch();
   document.getElementById('taskInput').value = '';
   submittedRunId = null;
   document.getElementById('launchMsg').textContent = '';
@@ -1456,6 +1474,13 @@ async function launchRun() {
   const enable_pr = document.getElementById('enablePrChk').checked;
   const codex_model = document.getElementById('codexModelInput').value.trim();
   const codex_reasoning_effort = document.getElementById('codexEffortSelect').value.trim();
+  const publicRepoConsent = document.getElementById('publicRepoConsent').checked;
+  const publicRepoQuery = document.getElementById('publicRepoQuery').value.trim();
+  if (publicRepoConsent && !publicRepoQuery) {
+    document.getElementById('publicRepoSettings').open = true;
+    openSettings('publicRepoQuery');
+    return;
+  }
   const msg = document.getElementById('launchMsg');
   const qwen_models = {};
   for (const [role, id] of Object.entries(localRoles)) {
@@ -1480,8 +1505,10 @@ async function launchRun() {
       codex_model,
       codex_reasoning_effort,
       qwen_models,
+      ...(publicRepoConsent ? {public_repo_confirmed:true, public_repo_query:publicRepoQuery} : {}),
     });
     submittedRunId = res.run_id;
+    resetPublicRepoSearch();
     msg.textContent = 'Run accepted: ' + res.run_id + '. Waiting for preflight...';
     updateRunViews();
     pollStatus();
@@ -1673,7 +1700,7 @@ document.getElementById('composer').addEventListener('submit', event => {
   event.preventDefault();
   launchRun();
 });
-for (const id of [...Object.values(localRoles), 'enableCodexChk', 'codexModelInput', 'codexEffortSelect', 'enablePrChk']) {
+for (const id of [...Object.values(localRoles), 'enableCodexChk', 'codexModelInput', 'codexEffortSelect', 'enablePrChk', 'publicRepoConsent']) {
   document.getElementById(id).addEventListener('change', updateComposerHints);
 }
 document.getElementById('cwdInput').addEventListener('input', updateComposerHints);
@@ -2180,6 +2207,11 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "start_codex requires enable_codex=true (local_only=false)"})
                 return
             try:
+                public_query = qwen_public_repo.validate_public_query(body.get("public_repo_query"))
+                if public_query and (body.get("public_repo_confirmed") is not True or self.server.bound_host not in ("127.0.0.1","localhost","::1")):
+                    raise ValueError("Public GitHub search requires explicit approval from the local dashboard.")
+                if body.get("public_repo_confirmed") is True and not public_query:
+                    raise ValueError("Enter public keywords to approve a GitHub search.")
                 codex_model = qwen_team.validate_codex_model(body.get("codex_model"))
                 codex_effort = qwen_team.validate_codex_effort(body.get("codex_reasoning_effort"))
                 qwen_models = qwen_team.validate_qwen_models(body.get("qwen_models"), require_installed=True)
@@ -2210,6 +2242,8 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     cmd += ["--codex-reasoning", codex_effort]
                 if qwen_models:
                     cmd += ["--qwen-models", json.dumps(qwen_models, separators=(",", ":"))]
+                if public_query:
+                    cmd.append("--public-repo-query=" + public_query)
                 qwen_team._update_recent_runs(
                     {
                         "run_id": rid,
