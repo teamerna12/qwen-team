@@ -1245,6 +1245,17 @@ class TestWebUISecurity(unittest.TestCase):
         self.thread.join(timeout=3)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_ui_keeps_safety_controls_outside_settings(self) -> None:
+        code, html = _no_proxy_request(f"{self.base}/")
+        self.assertEqual(code, 200)
+        main, settings = html.split('<dialog id="settingsDialog"', 1)
+        settings = settings.split("</dialog>", 1)[0]
+        for control in ('id="settingsButton"', 'id="taskInput"', 'id="runSearch"', 'id="runsBody"', "Emergency STOP"):
+            self.assertIn(control, main)
+        for control in ('id="cwdInput"', 'id="qwenCoder"', 'id="sandboxForm"', 'id="enableCodexChk"', 'id="enablePrChk"'):
+            self.assertIn(control, settings)
+            self.assertNotIn(control, main)
+
     def test_ui_lists_local_profiles_and_forwards_selected_models(self) -> None:
         headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
         code, html = _no_proxy_request(f"{self.base}/")

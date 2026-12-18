@@ -65,6 +65,8 @@
 
 เมื่อเปิดหน้าเว็บ `http://127.0.0.1:8088/` ขึ้นมา จะเห็นหน้าจอแบ่งเป็น 4 ส่วนหลักๆ:
 
+**Dashboard layout:** Start a task from the center composer. Search and inspect previous runs from the sidebar. Open **Settings** (gear) for the repository path, per-role models, sandbox, Preflight Doctor, and Cloud Codex/GitHub options. **Emergency STOP** stays at the top, outside Settings.
+
 ### ส่วนที่ 1: แถบด้านบน (ปุ่มเบรกฉุกเฉิน)
 - ป้าย **`STOP: OFF`** (สีเขียว) = ระบบพร้อมทำงานปกติ
 - ปุ่มสีแดง **`Emergency STOP`** = กดเมื่ออยากสั่งหยุด AI ทันที (AI จะหยุดเมื่อจบขั้นตอนย่อยที่กำลังทำอยู่)

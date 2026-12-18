@@ -42,48 +42,179 @@ DASHBOARD_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>qwen-team Dashboard</title>
 <style>
-  :root { --bg:#f8fafc; --card:#ffffff; --border:#e2e8f0; --text:#0f172a; --muted:#64748b; --accent:#0284c7; --accent-hover:#0369a1; --ok:#16a34a; --warn:#d97706; --err:#dc2626; }
+  :root { --bg:#fafafa; --side:#f4f4f4; --paper:#fff; --border:#e5e5e5; --text:#191919; --muted:#606060; --ink:#202020; --ok:#286443; --warn:#865d26; --err:#a8252a; }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
-  header { padding:14px 20px; background:#ffffff; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
-  h1 { margin:0; font-size:18px; letter-spacing:0.3px; color:var(--text); }
-  main { padding:18px 20px; max-width:1260px; margin:0 auto; display:grid; grid-template-columns:1fr 1fr; gap:16px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; box-shadow:0 1px 2px rgba(15,23,42,0.04); }
-  .full { grid-column:1 / -1; }
-  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:8px; }
-  label { font-size:12px; color:var(--muted); display:block; margin-top:8px; font-weight:500; }
-  input, textarea, select { width:100%; background:#ffffff; color:var(--text); border:1px solid #cbd5e1; border-radius:6px; padding:8px; font-family:inherit; }
-  input:focus, textarea:focus, select:focus { outline:2px solid #bae6fd; border-color:var(--accent); }
-  button { background:var(--accent); color:#ffffff; border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
-  button:hover { background:var(--accent-hover); }
-  button.danger { background:var(--err); color:#ffffff; }
-  button.danger:hover { background:#b91c1c; }
-  button.secondary { background:#f1f5f9; color:#334155; border:1px solid #cbd5e1; }
-  button.secondary:hover { background:#e2e8f0; }
-  .pill { display:inline-block; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; background:#f1f5f9; color:#475569; }
-  .pill.ok { background:#dcfce7; color:#166534; }
-  .pill.err { background:#fee2e2; color:#991b1b; }
-  .pill.warn { background:#fef3c7; color:#92400e; }
-  pre { background:#f8fafc; color:#1e293b; padding:10px; border-radius:6px; overflow:auto; max-height:280px; font-size:12px; border:1px solid var(--border); }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th { color:var(--muted); font-weight:600; background:#f8fafc; }
-  th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
-  a { color:var(--accent); }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  [hidden] { display:none !important; }
+  .app { display:grid; grid-template-columns:250px minmax(0,1fr); min-height:100dvh; }
+  .rail { position:sticky; top:0; height:100dvh; overflow:auto; background:var(--side); border-right:1px solid var(--border); padding:18px 13px; }
+  .brand { display:flex; align-items:center; gap:10px; padding:3px 8px 20px; font-size:16px; font-weight:720; letter-spacing:-.02em; }
+  .brand-mark { display:grid; place-items:center; width:30px; height:30px; border:1px solid var(--border); border-radius:9px; background:var(--paper); font-size:15px; }
+  .nav { display:grid; gap:3px; }
+  button, input, textarea, select { font:inherit; color:inherit; }
+  button { border:1px solid transparent; background:var(--ink); color:white; padding:8px 12px; border-radius:9px; font-weight:620; cursor:pointer; }
+  button:hover { filter:brightness(.92); }
+  button:disabled { opacity:.52; cursor:not-allowed; }
+  button.secondary { background:var(--paper); color:var(--text); border-color:var(--border); }
+  button.quiet { background:transparent; color:var(--text); }
+  button.quiet:hover { background:#eaeaea; filter:none; }
+  .nav button { display:flex; align-items:center; text-align:left; width:100%; gap:9px; }
+  .nav svg, .icon { flex:none; width:17px; height:17px; }
+  .history-head { padding:21px 8px 8px; font-weight:650; font-size:13px; }
+  .search { position:relative; margin:0 4px 6px; }
+  .search .icon { pointer-events:none; position:absolute; left:8px; top:10px; color:var(--muted); }
+  .search input { padding:7px 8px 7px 32px; background:#fbfbfb; font-size:13px; }
+  .history { display:grid; gap:3px; }
+  .history button { width:100%; text-align:left; display:grid; gap:3px; min-width:0; padding:8px; }
+  .history button[aria-current="true"] { background:#e8e8e8; }
+  .history-title { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:580; }
+  .history-meta, .empty, .hint { color:var(--muted); font-size:12px; }
+  .empty { padding:7px 8px; margin:0; }
+  .workspace { min-width:0; }
+  .topbar { min-height:55px; display:flex; gap:10px; align-items:center; justify-content:space-between; padding:10px 22px; }
+  .topbar .row { margin:0; justify-content:flex-end; }
+  .runtime-mini { display:flex; align-items:center; gap:7px; color:var(--muted); font-size:12px; }
+  .dot { width:7px; height:7px; border-radius:100%; background:#888; }
+  .dot.ok { background:#408263; }
+  .dot.err { background:var(--err); }
+  button.danger { color:var(--err); border-color:#ecd2d2; background:#fffafa; font-size:12px; }
+  button.danger:hover { background:#ffecec; filter:none; }
+  main { width:min(100% - 42px, 740px); margin:clamp(42px,18vh,200px) auto 52px; }
+  .intro { text-align:center; margin-bottom:27px; }
+  .eyebrow { color:var(--muted); font-size:11px; font-weight:690; letter-spacing:.13em; text-transform:uppercase; }
+  h1 { margin:7px 0 4px; font-size:clamp(25px,4vw,35px); font-weight:650; letter-spacing:-.05em; line-height:1.16; }
+  .intro p { margin:10px 0 0; color:var(--muted); }
+  .composer { background:var(--paper); border:1px solid var(--border); border-radius:18px; padding:12px; box-shadow:0 2px 8px #11111109; }
+  label { display:block; margin:8px 0 4px; color:var(--muted); font-size:12px; font-weight:570; }
+  input:not([type=checkbox]), textarea, select { width:100%; min-width:0; background:var(--paper); border:1px solid #d8d8d8; border-radius:8px; padding:8px 10px; }
+  input[type=checkbox] { width:auto; margin:0 5px 0 0; vertical-align:middle; }
+  :focus-visible { outline:2px solid #5b6474; outline-offset:2px; }
+  .composer textarea { resize:vertical; display:block; border:0; padding:5px 6px 1px; min-height:76px; }
+  .composer textarea:focus-visible { outline:none; }
+  .composer:focus-within { border-color:#9e9e9e; }
+  .composer-bar { display:flex; justify-content:space-between; gap:10px; align-items:center; padding-top:6px; }
+  .composer-bar .row { margin:0; }
+  .chip { max-width:100%; display:flex; align-items:center; gap:5px; min-width:0; color:#454545; font-size:12px; font-weight:530; }
+  .chip span { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; }
+  .run { display:flex; align-items:center; gap:7px; white-space:nowrap; }
+  .run .icon { width:14px; height:14px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px; }
+  .mode { margin:10px 2px 0; text-align:center; }
+  .message { margin:8px 2px 0; font-size:13px; min-height:18px; }
+  .message:empty { min-height:0; margin:0; }
+  .message.error { color:var(--err); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:100px; font-size:11px; font-weight:620; background:#eee; color:#474747; white-space:nowrap; }
+  .pill.ok { background:#e9f4ed; color:var(--ok); }
+  .pill.err { background:#f9e9e9; color:var(--err); }
+  .pill.warn { background:#fff3e2; color:var(--warn); }
+  #detailCard { margin-top:24px; padding:15px; border:1px solid var(--border); background:var(--paper); border-radius:13px; }
+  .detail-head, .settings-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+  h2 { margin:0; font-size:17px; letter-spacing:-.02em; }
+  #detailSummary { margin:6px 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  pre { padding:10px; background:#f7f7f7; border:1px solid var(--border); border-radius:8px; max-height:300px; overflow:auto; font-size:12px; }
+  dialog { width:min(570px, calc(100vw - 24px)); max-height:min(88dvh,850px); padding:0; border:1px solid var(--border); border-radius:17px; background:var(--paper); color:var(--text); box-shadow:0 15px 70px #1112; }
+  dialog::backdrop { background:#18181842; }
+  .settings-head { position:sticky; top:0; z-index:1; background:var(--paper); padding:14px 20px; border-bottom:1px solid var(--border); }
+  .settings-body { padding:5px 20px 16px; }
+  .settings-group { padding:12px 0; border-bottom:1px solid var(--border); min-width:0; }
+  .settings-group:last-child { border:0; }
+  .settings-group h3 { margin:0 0 5px; font-size:14px; }
+  #statusBox { overflow-wrap:anywhere; }
+  :is(button,input,textarea,select) { scroll-margin-top:70px; }
+  .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  @media (max-width:700px) {
+    .app { grid-template-columns:minmax(0,1fr); }
+    .rail { position:static; height:auto; max-height:210px; border-right:0; border-bottom:1px solid var(--border); padding:10px; }
+    .brand { padding:0 6px 6px; }
+    .nav { display:flex; }
+    .nav button { width:auto; }
+    .history-head { padding-top:7px; }
+    .history { grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr)); }
+    .topbar { padding:10px 12px; }
+    main { margin:35px auto; width:calc(100% - 28px); }
+    .runtime-mini { max-width:115px; }
+  }
+  @media (max-width:370px) { .composer-bar { align-items:stretch; flex-direction:column; } .run { justify-content:center; } }
 </style>
 </head>
 <body>
-<header>
-  <h1>qwen-team Local Control Panel</h1>
-  <div class="row" style="margin:0">
-    <span id="stopBadge" class="pill">STOP: OFF</span>
-    <button class="danger" onclick="setStop(true)">Emergency STOP</button>
-    <button class="secondary" onclick="setStop(false)">Clear STOP</button>
+<div class="app">
+  <aside class="rail" aria-label="Navigation and recent runs">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span>Qwen Team</div>
+    <nav class="nav" aria-label="Actions">
+      <button class="quiet" type="button" onclick="newTask()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New task</button>
+      <button id="settingsButton" class="quiet" type="button" onclick="openSettings()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 3h4l.5 3 2.4 1.4 2.8-1 2 3.5-2.3 2v2.7l2.3 2-2 3.5-2.8-1-2.4 1.4-.5 2.5h-4l-.5-2.5-2.4-1.4-2.8 1-2-3.5 2.3-2v-2.7l-2.3-2 2-3.5 2.8 1L9.5 6z" transform="translate(0 -1)"/><circle cx="12" cy="12" r="3"/></svg>Settings</button>
+    </nav>
+    <div class="history-head" id="historyTitle">Recent runs</div>
+    <div class="search">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>
+      <label for="runSearch" class="sr-only">Search recent runs</label>
+      <input id="runSearch" type="search" placeholder="Search runs" oninput="renderRuns()"/>
+    </div>
+    <div id="runsBody" class="history" aria-labelledby="historyTitle"><p class="empty">No runs yet</p></div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div class="runtime-mini" role="status"><span id="runtimeDot" class="dot" aria-hidden="true"></span><span id="runtimeMini">Checking runtime...</span></div>
+      <div class="row">
+        <span id="stopBadge" class="pill ok">STOP: OFF</span>
+        <button type="button" class="danger" onclick="setStop(true)">Emergency STOP</button>
+        <button id="clearStopButton" type="button" class="secondary" onclick="setStop(false)" hidden>Clear STOP</button>
+      </div>
+    </header>
+    <main>
+      <section class="intro" aria-labelledby="composerTitle">
+        <div class="eyebrow">Local coding workspace</div>
+        <h1 id="composerTitle">What should Qwen work on?</h1>
+        <p>Describe a change, ask for a fix, or give the team a task.</p>
+      </section>
+      <form id="composer" class="composer">
+        <label class="sr-only" for="taskInput">Task prompt</label>
+        <textarea id="taskInput" rows="3" placeholder="Describe your task..." required></textarea>
+        <div class="composer-bar">
+          <button class="quiet chip" id="coderChip" type="button" onclick="openSettings('qwenCoder')" aria-label="Change Coder model in Settings"><span>Coder: Default</span> <span aria-hidden="true">&#8964;</span></button>
+          <button class="run" id="startRun" type="submit">Start run <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 12 13 0m-5-5 5 5-5 5"/></svg></button>
+        </div>
+      </form>
+      <p id="modeSummary" class="hint mode">Local only &middot; No GitHub push or PR</p>
+      <p id="launchMsg" class="message" role="status"></p>
+      <section id="detailCard" aria-labelledby="detailHeading" hidden>
+        <div class="detail-head"><h2 id="detailHeading">Run details</h2><button type="button" class="quiet" onclick="closeRun()" aria-label="Close run details">&times;</button></div>
+        <p id="detailSummary" class="hint"></p>
+        <div class="row"><button id="resumeButton" class="secondary" type="button" hidden>Resume run</button></div>
+        <p id="detailMessage" class="message" role="status"></p>
+        <details><summary id="detailTitle">Technical details</summary><pre id="detailOut"></pre></details>
+      </section>
+    </main>
   </div>
-</header>
-<main>
-  <section class="card">
-    <h3 style="margin:0 0 8px 0">Runtime &amp; GPU Status</h3>
-    <div id="statusBox" style="font-size:13px;color:var(--muted)">Loading...</div>
+</div>
+
+<dialog id="settingsDialog" aria-labelledby="settingsHeading">
+  <header class="settings-head"><h2 id="settingsHeading">Settings</h2><form method="dialog"><button class="secondary" aria-label="Close settings" type="submit">&times;</button></form></header>
+  <div class="settings-body">
+    <section class="settings-group">
+      <h3>Workspace</h3>
+      <label for="cwdInput">Repository path (local only)</label>
+      <input id="cwdInput" value="C:\\Qwen" />
+    </section>
+    <section class="settings-group" aria-label="Local Qwen models">
+      <fieldset style="border:1px solid var(--border);border-radius:8px;margin:10px 0;padding:8px">
+      <legend>Local Qwen models</legend>
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+        <div><label for="qwenPlanner">Planner (and Triage)</label><select id="qwenPlanner"></select></div>
+        <div><label for="qwenCoder">Coder</label><select id="qwenCoder"></select></div>
+        <div><label for="qwenTester">Tester</label><select id="qwenTester"></select></div>
+        <div><label for="qwenReviewer">Reviewer</label><select id="qwenReviewer"></select></div>
+      </div>
+      <div id="qwenModelsInfo" role="status" style="margin-top:6px;color:var(--muted);font-size:11px">
+        Models switch when each role starts. Choosing one does not load it now.
+      </div>
+    </fieldset>
+    </section>
+    <section class="settings-group">
+      <h3>Runtime &amp; sandbox</h3>
+      <div id="statusBox" style="font-size:13px;color:var(--muted)">Loading...</div>
     <div class="row">
       <button class="secondary" onclick="runDoctor()">Run Preflight Doctor</button>
       <button id="btnSandboxOs" class="secondary" onclick="setSandboxRunner('os')">Sandbox: OS</button>
@@ -98,27 +229,11 @@ DASHBOARD_HTML = """<!doctype html>
     </form>
     <div id="sandboxMsg" role="status" style="margin-top:6px;font-size:12px;color:var(--muted)"></div>
     <pre id="doctorOut" style="display:none;margin-top:10px"></pre>
-  </section>
-
-  <section class="card">
-    <h3 style="margin:0 0 8px 0">Launch New Run</h3>
-    <label>Repository Path (local path only)</label>
-    <input id="cwdInput" value="C:\\Qwen" />
-    <label>Task Prompt</label>
-    <textarea id="taskInput" rows="3" placeholder="Describe the feature or bug fix..."></textarea>
-    <fieldset style="border:1px solid var(--border);border-radius:8px;margin:10px 0;padding:8px">
-      <legend>Local Qwen models</legend>
-      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
-        <div><label for="qwenPlanner">Planner (and Triage)</label><select id="qwenPlanner"></select></div>
-        <div><label for="qwenCoder">Coder</label><select id="qwenCoder"></select></div>
-        <div><label for="qwenTester">Tester</label><select id="qwenTester"></select></div>
-        <div><label for="qwenReviewer">Reviewer</label><select id="qwenReviewer"></select></div>
-      </div>
-      <div id="qwenModelsInfo" role="status" style="margin-top:6px;color:var(--muted);font-size:11px">
-        Models switch when each role starts. Choosing one does not load it now.
-      </div>
-    </fieldset>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+    </section>
+    <section class="settings-group">
+      <h3>Cloud Codex &amp; publishing</h3>
+      <div class="hint">Both are off by default and apply only when enabled for a run.</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
       <div>
         <label>Codex Model</label>
         <select id="codexModelInput">
@@ -140,25 +255,11 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="row">
       <label style="margin:0"><input type="checkbox" id="enableCodexChk" style="width:auto" /> Enable Cloud Codex</label>
       <label style="margin:0"><input type="checkbox" id="enablePrChk" style="width:auto" /> Enable GitHub push / Draft PR</label>
-      <button onclick="launchRun()">Start Pipeline</button>
+
     </div>
-    <div style="margin-top:4px;font-size:11px;color:var(--muted)">Default: Local-only + No PR (opt in above to allow Cloud Codex or GitHub push/Draft PR).</div>
-    <div id="launchMsg" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>
-  </section>
-
-  <section class="card full">
-    <h3 style="margin:0 0 8px 0">Recent Runs</h3>
-    <table>
-      <thead><tr><th>Run ID</th><th>Status</th><th>Stage</th><th>Branch</th><th>Task</th><th>Actions</th></tr></thead>
-      <tbody id="runsBody"><tr><td colspan="6" style="color:var(--muted)">No runs yet</td></tr></tbody>
-    </table>
-  </section>
-
-  <section class="card full" id="detailCard" style="display:none">
-    <h3 style="margin:0 0 8px 0">Run Detail: <span id="detailTitle"></span></h3>
-    <pre id="detailOut"></pre>
-  </section>
-</main>
+    </section>
+  </div>
+</dialog>
 <script>
 const QWEN_TOKEN = __QWEN_TOKEN_JSON__;
 async function api(method, path, body) {
@@ -173,6 +274,74 @@ async function api(method, path, body) {
   try { data = JSON.parse(txt); } catch { data = { raw: txt }; }
   if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
   return data;
+}
+let recentRuns = [];
+let recentKey = '';
+let activeRun = null;
+let detailRequest = 0;
+
+function openSettings(focusId) {
+  const dialog = document.getElementById('settingsDialog');
+  if (!dialog.open) dialog.showModal();
+  if (focusId) document.getElementById(focusId).focus();
+}
+function updateComposerHints() {
+  const codex = document.getElementById('enableCodexChk').checked;
+  const pr = document.getElementById('enablePrChk').checked;
+  document.getElementById('modeSummary').textContent =
+    (codex ? 'Cloud Codex enabled' : 'Local only') + ' / ' +
+    (pr ? 'GitHub push and Draft PR enabled' : 'No GitHub push or PR');
+  const coder = document.getElementById('qwenCoder');
+  const selected = coder.selectedOptions[0];
+  document.querySelector('#coderChip span').textContent = 'Coder: ' +
+    (selected ? selected.textContent.replace(/^Default: /, '') : 'Default');
+}
+function closeRun() {
+  detailRequest++;
+  activeRun = null;
+  document.getElementById('detailCard').hidden = true;
+  renderRuns();
+  document.getElementById('taskInput').focus();
+}
+function newTask() {
+  document.getElementById('taskInput').value = '';
+  document.getElementById('launchMsg').textContent = '';
+  document.getElementById('runSearch').value = '';
+  closeRun();
+}
+function renderRuns() {
+  const filter = document.getElementById('runSearch').value.trim().toLowerCase();
+  const matching = recentRuns.filter(r =>
+    [r.task, r.run_id, r.branch, r.stage, r.status].some(s => String(s || '').toLowerCase().includes(filter))
+  );
+  const container = document.getElementById('runsBody');
+  const focusedId = container.contains(document.activeElement) ? document.activeElement.dataset.runId : '';
+  container.replaceChildren();
+  if (!matching.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty';
+    empty.textContent = filter ? 'No matching runs' : 'No runs yet';
+    container.appendChild(empty);
+    return;
+  }
+  for (const r of matching) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'quiet';
+    button.dataset.runId = r.run_id || '';
+    if (activeRun && activeRun.run_id === r.run_id) button.setAttribute('aria-current', 'true');
+    const label = document.createElement('span');
+    label.className = 'history-title';
+    label.textContent = r.task || r.run_id || 'Untitled run';
+    button.title = label.textContent;
+    const meta = document.createElement('span');
+    meta.className = 'history-meta';
+    meta.textContent = [r.status, r.stage].filter(Boolean).join(' / ');
+    button.append(label, meta);
+    button.addEventListener('click', () => inspectRun(r));
+    container.appendChild(button);
+    if (focusedId && focusedId === r.run_id) button.focus({preventScroll:true});
+  }
 }
 async function pollStatus() {
   try {
@@ -217,76 +386,21 @@ async function pollStatus() {
     sb.textContent = s.stop_latch ? 'STOP: ACTIVE' : 'STOP: OFF';
     sb.className = 'pill ' + (s.stop_latch ? 'err' : 'ok');
 
-    const tbody = document.getElementById('runsBody');
-    tbody.textContent = '';
-    const runs = s.recent_runs || [];
-    if (!runs.length) {
-      const tr = document.createElement('tr');
-      const td = document.createElement('td');
-      td.colSpan = 6;
-      td.style.color = 'var(--muted)';
-      td.textContent = 'No runs yet';
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-    } else {
-      for (const r of runs) {
-        const tr = document.createElement('tr');
-
-        const tdId = document.createElement('td');
-        const codeId = document.createElement('code');
-        codeId.textContent = r.run_id || '';
-        tdId.appendChild(codeId);
-        tr.appendChild(tdId);
-
-        const tdSt = document.createElement('td');
-        const pill = document.createElement('span');
-        const st = (r.status || '').toLowerCase();
-        const stClass = st === 'completed' ? 'ok' : (st === 'failed' ? 'err' : ((st === 'held' || st === 'paused' || st === 'stopped' || st === 'unverified') ? 'warn' : ''));
-        pill.className = 'pill ' + stClass;
-        pill.textContent = r.status || '';
-        tdSt.appendChild(pill);
-        if (r.error) {
-          const errDiv = document.createElement('div');
-          errDiv.style.fontSize = '11px';
-          errDiv.style.marginTop = '4px';
-          errDiv.style.color = st === 'failed' ? 'var(--err)' : 'var(--muted)';
-          errDiv.textContent = r.error;
-          tdSt.appendChild(errDiv);
-        }
-        tr.appendChild(tdSt);
-
-        const tdStage = document.createElement('td');
-        tdStage.textContent = r.stage || '';
-        tr.appendChild(tdStage);
-
-        const tdBr = document.createElement('td');
-        const codeBr = document.createElement('code');
-        codeBr.textContent = r.branch || '';
-        tdBr.appendChild(codeBr);
-        tr.appendChild(tdBr);
-
-        const tdTask = document.createElement('td');
-        tdTask.textContent = r.task || '';
-        tr.appendChild(tdTask);
-
-        const tdAct = document.createElement('td');
-        const btnInsp = document.createElement('button');
-        btnInsp.className = 'secondary';
-        btnInsp.textContent = 'Inspect';
-        btnInsp.addEventListener('click', () => inspectRun(r.run_id || '', r.repo_dir || ''));
-        const btnRes = document.createElement('button');
-        btnRes.className = 'secondary';
-        btnRes.style.marginLeft = '6px';
-        btnRes.textContent = 'Resume';
-        btnRes.addEventListener('click', () => resumeRun(r.run_id || '', r.repo_dir || ''));
-        tdAct.appendChild(btnInsp);
-        tdAct.appendChild(btnRes);
-        tr.appendChild(tdAct);
-
-        tbody.appendChild(tr);
-      }
+    const dot = document.getElementById('runtimeDot');
+    const mini = document.getElementById('runtimeMini');
+    dot.className = 'dot' + (s.stop_latch ? ' err' : s.llama_swap_running ? ' ok' : '');
+    mini.textContent = s.gpu_lock?.locked ? 'Pipeline running' : s.llama_swap_running ? 'llama-swap running' : 'llama-swap stopped';
+    document.getElementById('clearStopButton').hidden = !s.stop_latch;
+    const runs = Array.isArray(s.recent_runs) ? s.recent_runs : [];
+    const key = JSON.stringify(runs);
+    if (key !== recentKey) {
+      recentKey = key;
+      recentRuns = runs;
+      renderRuns();
     }
   } catch (e) {
+    document.getElementById('runtimeDot').className = 'dot err';
+    document.getElementById('runtimeMini').textContent = 'Status unavailable';
     document.getElementById('statusBox').textContent = 'Status error: ' + e.message;
   }
 }
@@ -376,6 +490,7 @@ async function loadQwenModels() {
   } catch (e) {
     document.getElementById('qwenModelsInfo').textContent = 'Could not list local models. Starting a run will use defaults.';
   }
+  updateComposerHints();
 }
 async function launchRun() {
   const cwd = document.getElementById('cwdInput').value.trim();
@@ -390,6 +505,11 @@ async function launchRun() {
     const profile = document.getElementById(id).value;
     if (profile) qwen_models[role] = profile;
   }
+  const start = document.getElementById('startRun');
+  if (start.disabled) return;
+  start.disabled = true;
+  msg.className = 'message';
+  msg.textContent = 'Starting run...';
   try {
     const res = await api('POST', '/api/runs', {
       cwd,
@@ -404,22 +524,66 @@ async function launchRun() {
     });
     msg.textContent = 'Started run ' + res.run_id + ' (PID ' + res.pid + ')';
     pollStatus();
-  } catch (e) { msg.textContent = 'Error: ' + e.message; }
+  } catch (e) {
+    msg.className = 'message error';
+    msg.textContent = 'Error: ' + e.message;
+  } finally {
+    start.disabled = false;
+  }
 }
-async function inspectRun(runId, cwd) {
-  document.getElementById('detailCard').style.display = 'block';
-  document.getElementById('detailTitle').textContent = runId;
+async function inspectRun(run, scroll = true) {
+  const ticket = ++detailRequest;
+  activeRun = run;
+  renderRuns();
+  const card = document.getElementById('detailCard');
+  const msg = document.getElementById('detailMessage');
+  const resume = document.getElementById('resumeButton');
+  card.hidden = false;
+  document.getElementById('detailHeading').textContent = run.task || run.run_id || 'Run details';
+  document.getElementById('detailTitle').textContent = 'Technical details / ' + run.run_id;
+  document.getElementById('detailSummary').textContent = [run.status, run.stage, run.branch, run.error].filter(Boolean).join(' / ');
+  const out = document.getElementById('detailOut');
+  out.textContent = 'Loading run details...';
+  msg.textContent = '';
+  resume.hidden = true;
+  if (scroll) card.scrollIntoView({block:'nearest'});
   try {
-    const res = await api('GET', '/api/runs/' + encodeURIComponent(runId) + '?cwd=' + encodeURIComponent(cwd));
-    document.getElementById('detailOut').textContent = JSON.stringify(res, null, 2);
-  } catch (e) { document.getElementById('detailOut').textContent = 'Error: ' + e.message; }
+    const res = await api('GET', '/api/runs/' + encodeURIComponent(run.run_id) + '?cwd=' + encodeURIComponent(run.repo_dir));
+    if (ticket !== detailRequest) return;
+    out.textContent = JSON.stringify(res, null, 2);
+    const status = res.state?.status || run.status;
+    if (['paused', 'stopped'].includes(status)) {
+      resume.hidden = false;
+      resume.onclick = () => resumeRun(run);
+    }
+  } catch (e) {
+    if (ticket === detailRequest) msg.textContent = 'Could not read run: ' + e.message;
+  }
 }
-async function resumeRun(runId, cwd) {
+async function resumeRun(run) {
+  const msg = document.getElementById('detailMessage');
+  const button = document.getElementById('resumeButton');
+  if (button.disabled) return;
+  button.disabled = true;
   try {
-    const res = await api('POST', '/api/runs/' + encodeURIComponent(runId) + '/resume', { cwd });
-    alert('Resumed ' + runId + ' (PID ' + res.pid + ')');
+    const res = await api('POST', '/api/runs/' + encodeURIComponent(run.run_id) + '/resume', { cwd: run.repo_dir });
+    if (activeRun?.run_id === run.run_id) {
+      msg.textContent = 'Resumed ' + run.run_id + ' (PID ' + res.pid + ')';
+      button.hidden = true;
+    }
     pollStatus();
-  } catch (e) { alert(e.message); }
+  } catch (e) {
+    if (activeRun?.run_id === run.run_id) msg.textContent = 'Error: ' + e.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+document.getElementById('composer').addEventListener('submit', event => {
+  event.preventDefault();
+  launchRun();
+});
+for (const id of ['qwenCoder', 'enableCodexChk', 'enablePrChk']) {
+  document.getElementById(id).addEventListener('change', updateComposerHints);
 }
 pollStatus();
 setInterval(pollStatus, 3000);
