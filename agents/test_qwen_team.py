@@ -1605,7 +1605,7 @@ class TestWebUISecurity(unittest.TestCase):
         proc = mock.Mock(returncode=1)
         proc.communicate.return_value = (json.dumps({"run_id":rid,"status":"paused","reason":"Backup not ready"}).encode(), b"")
         qwen_team_ui.QwenTeamUIHandler._watch_launched_run(
-            None, proc, rid, str(self.tmp), "test backup", self.recent_path,
+            proc, rid, str(self.tmp), "test backup", self.recent_path,
         )
         [recent] = json.loads(self.recent_path.read_text(encoding="utf-8"))
         self.assertEqual(recent["status"], "paused")

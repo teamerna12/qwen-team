@@ -28,7 +28,7 @@ class TestRunChanges(unittest.TestCase):
         self.state = {
             "run_id": self.rid, "repo_dir": str(self.repo), "workspace_dir": str(self.repo),
             "base_sha": self.base, "use_worktree": False, "status": "paused", "stage": "publish",
-            "publish_state": {"review_required": True},
+            "publish_state": {"review_required": True, "review_target": "example/repo"},
         }
         self.srv = qwen_team_ui.create_server(
             host="127.0.0.1", port=0, token="test-local-preview", lock_path=self.tmp / "lock",
