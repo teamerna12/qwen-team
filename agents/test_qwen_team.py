@@ -152,6 +152,11 @@ class TestQwenTeamPipeline(unittest.TestCase):
         self.assertEqual(res["pr_url"], "https://github.com/org/repo/pull/42")
         self.assertTrue(read_only_calls[0])  # Planner exploration is read-only
         self.assertTrue(read_only_calls[-1])  # Reviewer exploration is read-only
+        timeline = json.loads((repo / ".qwen-team" / "runs" / "happy01" / "state.json").read_text(encoding="utf-8"))["timeline"]
+        self.assertEqual([step["stage"] for step in timeline], ["init", "plan", "code_attempt_1", "test_attempt_1", "review", "publish"])
+        self.assertEqual(timeline[2]["model"], "Qwen3.8-Flash-Next")
+        self.assertTrue(all(step.get("ended_at") for step in timeline))
+        self.assertEqual(timeline[-1]["outcome"], "Completed")
 
     def test_code_test_retry_passes_on_attempt_2(self) -> None:
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
@@ -325,6 +330,10 @@ class TestQwenTeamPipeline(unittest.TestCase):
         def fake_run_tree(cmd: Any, **kwargs: Any) -> dict[str, Any]:
             if isinstance(cmd, list) and cmd and "codex" in str(cmd[0]).lower():
                 codex_cmds.append(cmd)
+                output = Path(cmd[cmd.index("--output-last-message") + 1])
+                output.write_text(json.dumps({"summary": "fixture edit", "edits": [
+                    {"path": "src/app.py", "content": "# fixture patch\ndef add(a, b):\n    return a + b\n"},
+                ]}), encoding="utf-8")
                 return {"exit_code": 0, "stdout": "codex ok", "stderr": "", "timed_out": False}
             return real_run_tree(cmd, **kwargs)
 
@@ -335,6 +344,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             mock.patch.object(qwen_agent, "ask_qwen", side_effect=lambda **kw: next(ask_responses)),
             mock.patch.object(qwen_agent, "run_coding_task", side_effect=fake_coding_task),
             mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
+            mock.patch.object(qwen_team, "codex_chatgpt_auth", return_value=True),
             mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
         ):
             res = qwen_team.run_pipeline(
@@ -354,9 +364,12 @@ class TestQwenTeamPipeline(unittest.TestCase):
         self.assertEqual(len(codex_cmds), 1)
         self.assertEqual(coder_calls["n"], 1)  # Never looped back to local Coder after Codex!
         cmd = codex_cmds[0]
-        self.assertIn("--approve-for-me", cmd)
+        self.assertEqual(cmd[cmd.index("--ask-for-approval") + 1], "never")
         self.assertIn("--ephemeral", cmd)
-        self.assertIn("--add-dir", cmd)
+        self.assertNotIn("--add-dir", cmd)
+        self.assertEqual(cmd[cmd.index("--sandbox") + 1], "read-only")
+        self.assertIn("--output-schema", cmd)
+        self.assertIn('forced_login_method="chatgpt"', cmd)
         self.assertNotIn("--full-auto", cmd)
         self.assertIn("-m", cmd)
         self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.2-sol")
@@ -598,6 +611,10 @@ class TestQwenTeamPipeline(unittest.TestCase):
 
         def fake_run_tree(cmd: Any, **kwargs: Any) -> dict[str, Any]:
             if isinstance(cmd, list) and cmd and "codex" in str(cmd[0]).lower():
+                output = Path(cmd[cmd.index("--output-last-message") + 1])
+                output.write_text(json.dumps({"summary": "fixture edit", "edits": [
+                    {"path": "src/app.py", "content": "# fixture patch\ndef add(a, b):\n    return a + b\n"},
+                ]}), encoding="utf-8")
                 return {"exit_code": 0, "stdout": "codex ok", "stderr": "", "timed_out": False}
             return real_run_tree(cmd, **kwargs)
 
@@ -612,6 +629,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
                 return_value={"model": "Qwen4-35B-A3B", "summary": "ok", "files_changed": [], "hit_max_iterations": False},
             ),
             mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
+            mock.patch.object(qwen_team, "codex_chatgpt_auth", return_value=True),
             mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
             mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock2,
         ):
@@ -765,6 +783,10 @@ class TestQwenTeamPipeline(unittest.TestCase):
 
         def fake_run_tree(cmd: Any, **kwargs: Any) -> dict[str, Any]:
             if isinstance(cmd, list) and cmd and "codex" in str(cmd[0]).lower():
+                output = Path(cmd[cmd.index("--output-last-message") + 1])
+                output.write_text(json.dumps({"summary": "fixture edit", "edits": [
+                    {"path": "src/app.py", "content": "# fixture patch\ndef add(a, b):\n    return a + b\n"},
+                ]}), encoding="utf-8")
                 return {"exit_code": 0, "stdout": "codex done", "stderr": "", "timed_out": False}
             if isinstance(cmd, list) and cmd and "pytest" in str(cmd[0]).lower():
                 return {"exit_code": 0, "stdout": "collected 0 items\nno tests ran in 0.01s", "stderr": "", "timed_out": False}
@@ -781,6 +803,9 @@ class TestQwenTeamPipeline(unittest.TestCase):
                 return_value={"model": "Qwen4-35B-A3B", "summary": "ok", "files_changed": [], "hit_max_iterations": False},
             ),
             mock.patch.object(qwen_team, "resolve_codex_cmd", return_value=r"C:\fake\codex.cmd"),
+            mock.patch.object(qwen_team, "codex_chatgpt_auth", return_value=True),
+            mock.patch.object(qwen_agent, "check_docker_sandbox", return_value={"ok": True}),
+            mock.patch.object(qwen_team.qwen_readiness, "check_test_runtime", return_value=None),
             mock.patch.object(qwen_agent, "_run_process_tree", side_effect=fake_run_tree),
             mock.patch.object(qwen_team, "stage_publish_pr") as pub_mock2,
         ):
@@ -864,6 +889,7 @@ class TestModelRoutingAndLlamaSwap(unittest.TestCase):
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
         with (
             mock.patch.object(qwen_agent, "_query_gpu_vram", return_value={"gpu": "RTX 5000 Ada", "used_mib": 29260, "free_mib": 3500, "total_mib": 32760}),
+            mock.patch.object(qwen_team.qwen_readiness, "available_ram_mib", return_value=100_000),
             mock.patch.object(qwen_team, "_query_gpu_compute_apps", return_value=[{"pid": 1234, "process_name": r"C:\Qwen\bin\llama-server.exe", "used_mib": 28500}]),
             mock.patch.object(qwen_agent, "get_llama_swap_running_models", return_value=["Qwen4-35B-A3B"]),
             mock.patch.object(qwen_team, "_detect_plim_contender", return_value={"active": False, "ollama_port_11434": False, "supervisor_detected": False}),
@@ -1166,6 +1192,110 @@ class TestSecurityAndContainmentGuards(unittest.TestCase):
         self.assertEqual(qwen_agent.parse_test_execution_evidence("test result: ok. 4 passed; 0 failed;", 0, "cargo test")["tests_executed"], 4)
 
 
+class TestLocalQwenRoleOverrides(unittest.TestCase):
+    def test_validation_requires_known_roles_and_model_profiles(self) -> None:
+        self.assertEqual(qwen_team.validate_qwen_models(None), {})
+        chosen = {"coder": "qwen3.8-27b", "reviewer": "qwen4"}
+        self.assertEqual(qwen_team.validate_qwen_models(chosen), chosen)
+        for bad in ([], "qwen4", {"unknown": "qwen4"}, {"coder": "auto"}, {"coder": []}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                qwen_team.validate_qwen_models(bad)
+        with mock.patch.object(qwen_agent, "is_profile_installed", return_value=False):
+            with self.assertRaisesRegex(ValueError, "missing or incomplete"):
+                qwen_team.validate_qwen_models(chosen, require_installed=True)
+
+    def test_backend_calls_selected_profiles_for_all_roles(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, key: qwen_agent.MODEL_PROFILES[key]["alias"]) as prewarm,
+            mock.patch.object(qwen_agent, "run_coding_task", return_value={"summary": "done", "files_changed": []}) as agent,
+            mock.patch.object(qwen_agent, "ask_qwen", side_effect=[
+                {"content": '{"summary":"test", "allowed_files":[]}'},
+                {"content": '{"decision":"APPROVE"}'},
+            ]) as ask,
+            mock.patch.object(qwen_team, "_get_full_diff_and_untracked", return_value=("", [])),
+            mock.patch.object(qwen_team, "_update_recent_runs"),
+        ):
+            path = Path(tmp)
+            chosen = {"planner":"qwen3.8-27b","coder":"qwen4","tester":"qwen4","reviewer":"qwen3.8-27b"}
+            ctx = qwen_team.RunContext(
+                run_id="test", task="test", repo_dir=path, workspace_dir=path, run_dir=path,
+                branch="test", base_ref="main", base_sha="test", use_worktree=False,
+                worktree_gitdir=None, extra_env={}, policy=qwen_team.load_policy(),
+                stop_latch_path=path/"STOP", state={"qwen_models": chosen},
+            )
+            qwen_team.stage_plan(ctx)
+            qwen_team.stage_code(ctx, 1)
+            qwen_team.stage_test(ctx, 1)
+            qwen_team.stage_review(ctx)
+        expected = list(chosen.values())
+        self.assertEqual([c.args[1] for c in prewarm.call_args_list], expected)
+        self.assertEqual([c.kwargs["model_profile"] for c in agent.call_args_list], expected)
+        self.assertEqual([c.kwargs["model_profile"] for c in ask.call_args_list], [expected[0], expected[-1]])
+
+    def test_backup_requires_a_different_known_local_profile(self) -> None:
+        self.assertEqual(qwen_team.validate_qwen_routing(None, None), ({}, {}))
+        with mock.patch.object(qwen_agent, "is_profile_installed", side_effect=lambda key: key != "qwen3.8-flash-next"):
+            self.assertEqual(
+                qwen_team.validate_qwen_routing({"coder":"qwen3.8-flash-next"}, {"coder":"qwen4"}, require_installed=True),
+                ({"coder":"qwen3.8-flash-next"}, {"coder":"qwen4"}),
+            )
+            for value in (["qwen4"], {"unknown":"qwen4"}, {"planner":"auto"}, {"coder":"qwen3.8-flash-next"}, {"planner":"qwen3.8-flash-next"}):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    qwen_team.validate_qwen_routing({}, value, require_installed=True)
+
+    def test_use_only_the_approved_backup_after_primary_start_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(qwen_team, "_update_recent_runs"):
+            path = Path(tmp)
+            ctx = qwen_team.RunContext(
+                run_id="backup", task="test", repo_dir=path, workspace_dir=path, run_dir=path,
+                branch="test", base_ref="main", base_sha="test", use_worktree=False,
+                worktree_gitdir=None, extra_env={}, policy=qwen_team.load_policy(),
+                stop_latch_path=path/"STOP",
+                state={"qwen_fallbacks": {"coder": "qwen3.8-27b"}, "plan": {"allowed_files": []}},
+            )
+            with (
+                mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+                mock.patch.object(qwen_team, "_prewarm_profile", side_effect=[RuntimeError("secret from runtime"), "Qwen3.8-27B"]) as prewarm,
+                mock.patch.object(qwen_agent, "run_coding_task", return_value={"summary":"done", "files_changed":[]}) as agent,
+            ):
+                qwen_team.stage_code(ctx, 1)
+                self.assertEqual([c.args[1] for c in prewarm.call_args_list], ["qwen3.8-flash-next", "qwen3.8-27b"])
+                self.assertEqual(agent.call_args.kwargs["model_profile"], "qwen3.8-27b")
+                latest = ctx.state["timeline"][-1]
+                self.assertEqual(latest["model"], "Qwen3.8-27B")
+                self.assertIn("Used approved backup", latest["fallback_reason"])
+                self.assertNotIn("secret", json.dumps(latest))
+
+            with (
+                mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+                mock.patch.object(qwen_team, "_prewarm_profile", return_value="Qwen3.8-Flash-Next") as prewarm,
+                mock.patch.object(qwen_agent, "run_coding_task", side_effect=RuntimeError("agent execution failed")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "execution failed"):
+                    qwen_team.stage_code(ctx, 2)
+                prewarm.assert_called_once_with(ctx, "qwen3.8-flash-next")
+
+            with (
+                mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
+                mock.patch.object(qwen_team, "_prewarm_profile", side_effect=RuntimeError("private error")) as prewarm,
+            ):
+                with self.assertRaisesRegex(qwen_team.StagePauseError, "Approved backup .* could not start"):
+                    qwen_team.stage_code(ctx, 3)
+                self.assertEqual([c.args[1] for c in prewarm.call_args_list], ["qwen3.8-flash-next", "qwen3.8-27b"])
+                self.assertEqual(ctx.state["status"], "paused")
+                self.assertNotIn("private error", json.dumps(ctx.state))
+
+    def test_explicit_choice_pauses_without_silently_falling_back(self) -> None:
+        ctx = mock.Mock()
+        ctx.state = {"qwen_models": {"coder": "qwen3.8-27b"}}
+        with mock.patch.object(qwen_team, "_prewarm_profile", side_effect=RuntimeError("not ready")) as prewarm:
+            with self.assertRaisesRegex(qwen_team.StagePauseError, "Selected coder model"):
+                qwen_team.stage_code(ctx, 1)
+        prewarm.assert_called_once_with(ctx, "qwen3.8-27b")
+        self.assertEqual(ctx.state["status"], "paused")
+
+
 class TestWebUISecurity(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="qwen_ui_test_"))
@@ -1173,6 +1303,8 @@ class TestWebUISecurity(unittest.TestCase):
         self.stop_path = self.tmp / "STOP"
         self.recent_path = self.tmp / ".recent.json"
         self.policy_path = self.tmp / "policy.json"
+        self.context_path = self.tmp / "llama-swap.yaml"
+        self.context_path.write_bytes(qwen_team_ui.LLAMA_SWAP_CONFIG.read_bytes())
         self.token = "test-secret-token-123456"
         self.srv = qwen_team_ui.create_server(
             host="127.0.0.1",
@@ -1182,6 +1314,7 @@ class TestWebUISecurity(unittest.TestCase):
             stop_latch_path=self.stop_path,
             recent_runs_path=self.recent_path,
             policy_path=self.policy_path,
+            context_path=self.context_path,
         )
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
@@ -1193,6 +1326,180 @@ class TestWebUISecurity(unittest.TestCase):
         self.srv.server_close()
         self.thread.join(timeout=3)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_context_settings_write_only_the_selected_profile_and_validate(self) -> None:
+        url = f"{self.base}/api/qwen-contexts"
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        original = self.context_path.read_bytes()
+        code, body = _no_proxy_request(url)
+        self.assertEqual(code, 200)
+        config = json.loads(body)
+        self.assertIn("qwen3.8-flash-next", config["values"])
+        updated = {"revision": config["revision"], "values": {"qwen3.8-flash-next": 98_304}}
+        code, _ = _no_proxy_request(url, method="POST", body=updated)
+        self.assertEqual(code, 403)
+        invalid = {"revision": config["revision"], "values": {"qwen3.8-flash-next": True}}
+        code, _ = _no_proxy_request(url, method="POST", headers=headers, body=invalid)
+        self.assertEqual(code, 400)
+        with mock.patch.object(qwen_team_ui, "_validate_swap_config", side_effect=ValueError("Rejected")):
+            code, _ = _no_proxy_request(url, method="POST", headers=headers, body=updated)
+        self.assertEqual(code, 400)
+        self.assertEqual(self.context_path.read_bytes(), original)
+
+        def check_candidate(path: Path) -> None:
+            self.assertNotEqual(path, self.context_path)
+            self.assertEqual(self.context_path.read_bytes(), original)
+            self.assertEqual(qwen_team_ui._context_config(path)[1]["values"]["qwen3.8-flash-next"], 98_304)
+
+        with mock.patch.object(qwen_team_ui, "_validate_swap_config", side_effect=check_candidate) as validate:
+            code, body = _no_proxy_request(url, method="POST", headers=headers, body=updated)
+            validate.assert_called_once()
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["values"], {**config["values"], "qwen3.8-flash-next": 98_304})
+        start, end = qwen_team_ui._context_slots(original.decode("utf-8"))["qwen3.8-flash-next"]
+        before = original.decode("utf-8")
+        self.assertEqual(self.context_path.read_bytes(), (before[:start] + "98304" + before[end:]).encode("utf-8"))
+        code, _ = _no_proxy_request(url, method="POST", headers=headers, body=updated)
+        self.assertEqual(code, 409)
+
+    def test_run_details_distinguish_verified_failed_and_missing_qa(self) -> None:
+        rid = "qa-evidence"
+        run_dir = self.tmp / ".qwen-team" / "runs" / rid
+        run_dir.mkdir(parents=True)
+        qwen_team.atomic_write_json(run_dir / "state.json", {"timeline": [{"stage": "test_attempt_10", "model": "Actual QA model"}]})
+        qwen_team.atomic_write_json(run_dir / "test_report_attempt_2.json", {
+            "passed": False, "verification_status": "failed", "error_output": "Expected 42, got 41",
+            "test_evidence": {"tests_executed": 3, "runner_detected": "unittest"},
+        })
+        qwen_team.atomic_write_json(run_dir / "test_report_attempt_10.json", {
+            "passed": True, "verification_status": "verified", "tests_executed": 4, "model": "Actual QA model",
+        })
+        qwen_team.atomic_write_json(run_dir / "codex_result.json", {
+            "validation_passed": True, "verification_status": "verified", "tests_executed": 0,
+        })
+        (run_dir / "audit.jsonl").write_text('{"event":"valid"}\n{"event":', encoding="utf-8")
+        url = f"{self.base}/api/runs/{rid}?cwd={urllib.parse.quote(str(self.tmp))}"
+        self.assertEqual(_no_proxy_request(url)[0], 403)
+        code, payload = _no_proxy_request(url, headers={"X-Qwen-Token": self.token})
+        self.assertEqual(code, 200)
+        data = json.loads(payload)
+        self.assertEqual(data["state"]["timeline"][0]["model"], "Actual QA model")
+        self.assertEqual(data["audit_tail"], [{"event": "valid"}])
+        after, passed, failed = data["qa_reports"]
+        self.assertEqual(after["status"], "unverified")
+        self.assertEqual((passed["label"], passed["status"], passed["verified_count"]), ("QA attempt 10", "verified", 4))
+        self.assertEqual((failed["status"], failed["verified_count"], failed["observed_count"]), ("failed", 0, 3))
+        self.assertIn("Expected 42", failed["output"])
+
+    def test_run_search_matches_qa_failures_and_files_without_loading_other_repos(self) -> None:
+        rid = "lookup-fixture"
+        runs = self.tmp / ".qwen-team" / "runs"
+        run = runs / rid
+        run.mkdir(parents=True)
+        qwen_team.atomic_write_json(self.recent_path, [
+            {"run_id": rid, "repo_dir": str(self.tmp), "task": "Fix export totals", "stage": "review", "status": "completed"},
+            {"run_id": "../invalid", "repo_dir": str(self.tmp), "task": "secret untracked"},
+        ])
+        qwen_team.atomic_write_json(run / "state.json", {"timeline": [{"stage": "coder"}, {"stage": "triage"}]})
+        qwen_team.atomic_write_json(run / "plan.json", {"allowed_files": ["app/export.py"]})
+        qwen_team.atomic_write_json(run / "test_report_attempt_1.json", {
+            "passed": False, "verification_status": "failed", "error_output": "ValueError: expected 42, got 41",
+            "new_test_files": ["tests/test_export.py"], "test_evidence": {},
+        })
+        qwen_team.atomic_write_json(run / "test_report_attempt_2.json", {
+            "passed": True, "verification_status": "verified", "tests_executed": 4,
+        })
+        (run / "audit.jsonl").write_text('{"files_changed":["app/totals.py"]}\n', encoding="utf-8")
+        url = f"{self.base}/api/run-search"
+        headers = {"X-Qwen-Token": self.token}
+        def search(query: str) -> list:
+            code, payload = _no_proxy_request(url + "?" + urllib.parse.urlencode({"q": query}), headers=headers)
+            self.assertEqual(code, 200)
+            return json.loads(payload)["matches"]
+
+        self.assertEqual(_no_proxy_request(url + "?q=failed")[0], 403)
+        self.assertEqual(_no_proxy_request(url + "?q=" + "d" * 201, headers=headers)[0], 400)
+        self.assertEqual(search("FAILED export")[0]["qa"], "qa-1")
+        self.assertEqual(search("ValueError expected")[0]["qa"], "qa-1")
+        self.assertEqual(search("tests/test_export.py")[0]["qa"], "qa-1")
+        self.assertEqual(search("passed export")[0]["qa"], "qa-2")
+        for query in ("totals triage", "app/export.py", "app/totals.py"):
+            result = search(query)
+            self.assertEqual(result[0]["run"]["run_id"], rid)
+            self.assertNotIn("qa", result[0])
+        self.assertEqual(search("secret untracked"), [])
+        self.assertEqual(search("unfound"), [])
+
+    def test_ui_keeps_safety_controls_outside_settings(self) -> None:
+        code, html = _no_proxy_request(f"{self.base}/")
+        self.assertEqual(code, 200)
+        sidebar = html.split("</aside>", 1)[0]
+        self.assertIn('id="searchButton"', sidebar)
+        self.assertNotIn('id="runSearch"', sidebar)
+        search = html.split('<dialog id="searchDialog"', 1)[1].split('</dialog>', 1)[0]
+        self.assertIn('id="runSearch"', search)
+        self.assertIn('id="searchResults"', search)
+        main, settings = html.split('<dialog id="settingsDialog"', 1)
+        settings = settings.split("</dialog>", 1)[0]
+        for control in ('id="settingsButton"', 'id="taskInput"', 'id="runSearch"', 'id="runsBody"', 'id="repoChip"', 'id="sandboxChip"', 'id="startAvailability"', "Emergency STOP"):
+            self.assertIn(control, main)
+        for chip in ("planner", "coder", "tester", "reviewer", "codex"):
+            self.assertIn(f'id="{chip}Chip"', main)
+        self.assertIn('aria-label="Models for this run"', main)
+        self.assertIn('aria-controls="runPanel" aria-expanded="false"', main)
+        for handle, target in (("resizeSidebar", "sidebar"), ("resizeRunPanel", "runPanel")):
+            self.assertIn(f'id="{handle}" role="separator"', main)
+            self.assertIn(f'aria-controls="{target}" aria-orientation="vertical" tabindex="0"', main)
+        self.assertIn('id="collapseSidebar"', sidebar)
+        self.assertIn('id="expandSidebar"', main)
+        self.assertNotIn('id="detailCard"', main.split('</main>', 1)[0])
+        self.assertIn('<aside id="runPanel" class="run-inspector"', main.split('</main>', 1)[1])
+        self.assertIn('id="codexChip" onclick="openSettings(\'enableCodexChk\')" data-off', main)
+        for control in ('id="cwdInput"', 'id="qwenCoder"', 'id="sandboxForm"', 'id="enableCodexChk"', 'id="enablePrChk"'):
+            self.assertIn(control, settings)
+            self.assertNotIn(control, main)
+
+    def test_ui_lists_local_profiles_and_forwards_selected_models(self) -> None:
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        code, html = _no_proxy_request(f"{self.base}/")
+        self.assertEqual(code, 200)
+        for label in ("qwenPlanner", "qwenCoder", "qwenTester", "qwenReviewer"):
+            self.assertIn(f'id="{label}"', html)
+            self.assertIn(f'id="{label}Backup"', html)
+        selection = {"planner": "qwen3.8-27b", "coder": "qwen4"}
+        backup = {"coder": "qwen3.8-27b"}
+        valid = {"cwd": str(self.tmp), "task": "test", "qwen_models": selection, "qwen_fallbacks": backup}
+        path = f"{self.base}/api/runs"
+        code, _ = _no_proxy_request(path, method="POST", body=valid)
+        self.assertEqual(code, 403)
+        with mock.patch.object(qwen_agent, "is_profile_installed", side_effect=lambda p: p != "qwen3.8-flash-next"):
+            code, body = _no_proxy_request(f"{self.base}/api/qwen-models")
+            self.assertEqual(code, 200)
+            catalog = json.loads(body)
+            self.assertIn("Flash-Next", catalog["defaults"]["coder"])
+            self.assertEqual([m["id"] for m in catalog["models"] if not m["installed"]], ["qwen3.8-flash-next"])
+            for invalid in ({"coder": "illegal"}, {"coder": "qwen3.8-flash-next"}, ["qwen4"]):
+                code, _ = _no_proxy_request(path, method="POST", headers=headers, body={**valid, "qwen_models": invalid, "qwen_fallbacks": {}})
+                self.assertEqual(code, 400)
+
+            proc = mock.Mock(pid=404, returncode=0)
+            proc.communicate.return_value = (b"", b"")
+            with (
+                mock.patch.object(self.srv, "launch_lock", threading.Lock()),
+                mock.patch.object(qwen_team_ui.QwenTeamUIHandler, "_is_busy", return_value=False),
+                mock.patch.object(qwen_team, "resolve_python_exe", return_value="python"),
+                mock.patch.object(qwen_team_ui.subprocess, "Popen", return_value=proc) as popen,
+                mock.patch.object(qwen_team_ui.QwenTeamUIHandler, "_watch_launched_run"),
+            ):
+                code, body = _no_proxy_request(path, method="POST", headers=headers, body=valid)
+            self.assertEqual(code, 202)
+            argv=popen.call_args.args[0]
+            self.assertEqual(json.loads(argv[argv.index("--qwen-models")+1]), selection)
+            self.assertEqual(json.loads(argv[argv.index("--qwen-fallbacks")+1]), backup)
+            self.assertEqual(json.loads(body)["qwen_fallbacks"], backup)
+            self.assertIn("--local-only", argv)
+            self.assertIn("--no-pr", argv)
+            self.assertEqual(json.loads(body)["qwen_models"], selection)
 
     def test_ui_status_and_csrf_token_and_unc_guards(self) -> None:
         with (
@@ -1285,6 +1592,45 @@ class TestWebUISecurity(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertFalse(self.stop_path.exists())
+
+    def test_stop_blocks_start_resume_and_queue_until_cleared(self) -> None:
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        def call(path: str, body: dict, method: str = "POST") -> tuple[int, dict]:
+            code, response = _no_proxy_request(f"{self.base}{path}", method=method, headers=headers, body=body)
+            return code, json.loads(response)
+
+        self.assertEqual(call("/api/stop", {}), (200, {"stop_latch": True}))
+        self.assertTrue(self.stop_path.exists())
+        with mock.patch("subprocess.Popen") as popen:
+            for path, params in (
+                ("/api/runs", {"task": "dashboard stop test"}),
+                ("/api/runs/20261218-080000-abcdef/resume", {}),
+                ("/api/queue", {"queue_file": "queue.jsonl"}),
+            ):
+                with self.subTest(path=path):
+                    code, body = call(path, {"cwd": str(self.tmp), **params})
+                    self.assertEqual(code, 423)
+                    self.assertIn("Clear STOP", body["error"])
+            popen.assert_not_called()
+            self.assertFalse(self.recent_path.exists())
+            self.assertEqual(call("/api/stop", {}, method="DELETE"), (200, {"stop_latch": False}))
+            self.assertFalse(self.stop_path.exists())
+            popen.return_value.pid = 1234
+            code, _ = call("/api/queue", {"cwd": str(self.tmp), "queue_file": "queue.jsonl"})
+            self.assertEqual(code, 202)
+            popen.assert_called_once()
+
+    def test_launch_watcher_preserves_intentional_paused_status(self) -> None:
+        rid = "expected-paused"
+        self.recent_path.write_text(json.dumps([{"run_id":rid,"status":"paused","error":"Backup not ready"}]), encoding="utf-8")
+        proc = mock.Mock(returncode=1)
+        proc.communicate.return_value = (json.dumps({"run_id":rid,"status":"paused","reason":"Backup not ready"}).encode(), b"")
+        qwen_team_ui.QwenTeamUIHandler._watch_launched_run(
+            proc, rid, str(self.tmp), "test backup", self.recent_path,
+        )
+        [recent] = json.loads(self.recent_path.read_text(encoding="utf-8"))
+        self.assertEqual(recent["status"], "paused")
+        self.assertEqual(recent["error"], "Backup not ready")
 
     def test_ui_launch_defaults_local_only_no_pr_and_records_preflight_failure(self) -> None:
         launched_cmds: list[list[str]] = []

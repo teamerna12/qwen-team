@@ -32,6 +32,8 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+from qwen_public_repo import PUBLIC_REPO_SCHEMA
+
 DEFAULT_BASE_URL = (os.getenv("QWEN_BASE_URL") or os.getenv("QWEN4_BASE_URL") or "http://127.0.0.1:8080/v1").rstrip("/")
 DEFAULT_MODEL = os.getenv("QWEN_MODEL") or os.getenv("QWEN4_MODEL") or "Qwen4-35B-A3B"
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -785,6 +787,13 @@ def _parse_direct_argv(
     if not Path(exe).is_absolute():
         search_path = (extra_env or {}).get("PATH") or os.environ.get("PATH")
         resolved = shutil.which(exe, path=search_path)
+        if os.name == "nt" and _normalize_exe_token(exe) == "python":
+            # Windows Store execution aliases can appear on PATH without an interpreter.
+            if not resolved or "windowsapps" in str(resolved).lower():
+                interpreter = Path(sys.executable).resolve() if sys.executable else None
+                if not interpreter or not interpreter.is_file() or "windowsapps" in str(interpreter).lower():
+                    raise ValueError("No usable Python interpreter was found for the Windows runner.")
+                resolved = str(interpreter)
         if resolved:
             rp = Path(resolved).resolve()
             if workspace is not None:
@@ -1616,8 +1625,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "FindTool",
+        "description": "Find existing local workspace tools by keyword. No network or external services.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "Tool name or intended action"}},
+            "required": ["query"],
+        },
+    },
+})
+
 READONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
-    t for t in TOOL_SCHEMAS if t["function"]["name"] in ("Read", "ListFiles", "Grep", "done")
+    t for t in TOOL_SCHEMAS if t["function"]["name"] in ("Read", "ListFiles", "Grep", "FindTool", "done")
 ]
 
 
@@ -1634,7 +1656,9 @@ class WorkspaceToolbox:
         audit_hook: Callable[[dict[str, Any]], None] | None = None,
         command_timeout: int = 120,
         sandbox_config: dict[str, Any] | None = None,
+        public_repo_lookup: Callable[[], dict[str, Any]] | None = None,
     ):
+        self.public_repo_lookup = public_repo_lookup
         self.workspace = workspace.resolve()
         self.allowed_files = allowed_files
         self.allowed_file_globs = allowed_file_globs
@@ -1676,6 +1700,25 @@ class WorkspaceToolbox:
 
     def execute(self, name: str, args: dict[str, Any]) -> str:
         try:
+            if name == "SearchPublicGitHub":
+                if self.public_repo_lookup is None or args != {}:
+                    return "ERROR: This tool requires an approved public query and accepts no arguments."
+                return json.dumps(self.public_repo_lookup(), ensure_ascii=False)
+
+            if name == "FindTool":
+                query = str(args.get("query") or "").strip().casefold()[:160]
+                words = query.split()
+                catalog = READONLY_TOOL_SCHEMAS if self.read_only else TOOL_SCHEMAS
+                matches = []
+                for schema in catalog:
+                    tool = schema["function"]
+                    title = tool["name"]
+                    description = tool.get("description", "")
+                    haystack = (title + " " + description).casefold()
+                    if title != "FindTool" and (not words or all(word in haystack for word in words)):
+                        matches.append((title.casefold() != query, title, description))
+                return json.dumps([{"name": name, "description": desc} for _, name, desc in sorted(matches)[:5]], ensure_ascii=False)
+
             if name == "Read":
                 p = _resolve_in_workspace(args["path"], self.workspace)
                 lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1963,6 +2006,7 @@ def run_coding_task(
     max_tokens: int = 4096,
     command_timeout: int = 120,
     sandbox_config: dict[str, Any] | None = None,
+    public_repo_lookup: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir '{workspace_dir}' is blocked by security policy.")
@@ -1989,6 +2033,7 @@ def run_coding_task(
         audit_hook=audit_hook,
         command_timeout=command_timeout,
         sandbox_config=sandbox_config,
+        public_repo_lookup=public_repo_lookup,
     )
 
     prompt_parts = [f"Workspace: {ws}", f"Task:\n{task}"]
@@ -2005,6 +2050,8 @@ def run_coding_task(
     ]
 
     schemas = READONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
+    if public_repo_lookup is not None:
+        schemas = [*schemas, PUBLIC_REPO_SCHEMA]
     summary = ""
     iterations_used = 0
     stopped = False
