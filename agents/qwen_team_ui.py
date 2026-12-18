@@ -1885,7 +1885,7 @@ async function loadChangesView() {
     changesSnapshot = result;
     const caveats = [];
     if (result.truncated) caveats.push('Preview capped at 240 KB.');
-    if (result.untracked_omitted) caveats.push('Untracked files are not shown.');
+    if (result.index_only) caveats.push('Unstaged and untracked files are not shown. Review opens after the local commit.');
     if (result.binary_omitted) caveats.push('Binary contents are not shown.');
     if (result.non_utf8_omitted) caveats.push('Some bytes could not be rendered as text.');
     if (!result.diff) caveats.push('No changes to display.');

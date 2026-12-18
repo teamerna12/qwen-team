@@ -100,14 +100,17 @@ class TestRunChanges(unittest.TestCase):
             "decision": "approved", "fingerprint": preview["fingerprint"],
         })[0], 409)
 
-    def test_worktree_preview_marks_untracked_as_omitted(self):
+    def test_in_progress_preview_uses_index_not_the_worktree(self):
         qwen_team.atomic_write_json(self.run_dir / "state.json", self.state)
-        (self.repo / "src/app.py").write_text("tracked change\n", encoding="utf-8")
+        (self.repo / "src/app.py").write_text("staged content\n", encoding="utf-8")
+        self.git("add", "src/app.py")
+        (self.repo / "src/app.py").write_text("unstaged content\n", encoding="utf-8")
         (self.repo / "outside-review.txt").write_text("untracked content\n", encoding="utf-8")
         code, preview = self.call()
         self.assertEqual(code, 200, preview)
-        self.assertTrue(preview["untracked_omitted"])
-        self.assertIn("+tracked change", preview["diff"])
+        self.assertTrue(preview["index_only"])
+        self.assertIn("+staged content", preview["diff"])
+        self.assertNotIn("unstaged content", preview["diff"])
         self.assertNotIn("untracked content", preview["diff"])
         self.assertFalse(preview["decision_allowed"])
 

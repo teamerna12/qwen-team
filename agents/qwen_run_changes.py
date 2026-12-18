@@ -171,22 +171,21 @@ def preview(recent_path: Path, run_id: str) -> tuple[dict[str, Any], Path]:
     if commit:
         raw, clipped = _git(repo, [*args, commit, "--"])
         source = "Recorded local commit"
-        untracked = False
     else:
         ws = _worktree(repo, run_id, state)
-        raw, clipped = _git(ws, [*args, "--"])
-        other, other_clipped = _git(ws, ["ls-files", "--others", "--exclude-standard", "-z"], 8_192)
-        untracked = bool(other or other_clipped)
-        source = "Current tracked worktree changes"
+        # Index only: Git can invoke configured clean filters when reading a working tree.
+        raw, clipped = _git(ws, [*args, "--cached", "--"])
+        source = "Staged changes only"
+    index_only = commit is None
 
     diff, binary, non_utf8 = _text_diff(raw)
-    complete = not (clipped or untracked or binary or non_utf8)
+    complete = not (clipped or index_only or binary or non_utf8)
     digest = _identity(base, commit, raw)
     review = _dict(_read(run_dir / "human_review.json", 8_192))
     decision_allowed = bool(raw and complete and entry.get("status") in _TERMINAL and state.get("status") in _TERMINAL)
     return {
         "source": source, "base": base, "commit": commit, "diff": diff, "fingerprint": digest,
-        "truncated": clipped, "untracked_omitted": untracked, "binary_omitted": binary,
+        "truncated": clipped, "index_only": index_only, "binary_omitted": binary,
         "non_utf8_omitted": non_utf8, "decision_allowed": decision_allowed,
         "publish_waiting": bool(state.get("status") in {"paused", "stopped"} and state.get("stage") == "publish"
                                 and _dict(state.get("publish_state")).get("review_required")
