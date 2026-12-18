@@ -121,6 +121,16 @@ DASHBOARD_HTML = """<!doctype html>
   .settings-body { padding:5px 20px 16px; }
   .settings-group { padding:12px 0; border-bottom:1px solid var(--border); min-width:0; }
   .settings-group:last-child { border:0; }
+  #settingsDialog { width:min(1000px, calc(100vw - 28px)); max-height:calc(100dvh - 24px); }
+  .settings-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:24px; }
+  .settings-column { min-width:0; }
+  .settings-column fieldset { min-width:0; }
+  #sandboxForm .row input { flex:1 1 170px; width:auto; }
+  #sandboxForm .row button { white-space:nowrap; }
+  @media (max-width:730px) {
+    .settings-layout { grid-template-columns:minmax(0,1fr); gap:0; }
+    .settings-column:first-child { border-bottom:1px solid var(--border); }
+  }
   .settings-group h3 { margin:0 0 5px; font-size:14px; }
   #statusBox { overflow-wrap:anywhere; }
   :is(button,input,textarea,select) { scroll-margin-top:70px; }
@@ -203,25 +213,12 @@ DASHBOARD_HTML = """<!doctype html>
 
 <dialog id="settingsDialog" aria-labelledby="settingsHeading">
   <header class="settings-head"><h2 id="settingsHeading">Settings</h2><form method="dialog"><button class="secondary" aria-label="Close settings" type="submit">&times;</button></form></header>
-  <div class="settings-body">
+  <div class="settings-body settings-layout">
+    <div class="settings-column">
     <section class="settings-group">
       <h3>Workspace</h3>
       <label for="cwdInput">Repository path (local only)</label>
       <input id="cwdInput" value="C:\\Qwen" />
-    </section>
-    <section class="settings-group" aria-label="Local Qwen models">
-      <fieldset style="border:1px solid var(--border);border-radius:8px;margin:10px 0;padding:8px">
-      <legend>Local Qwen models</legend>
-      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
-        <div><label for="qwenPlanner">Planner (and Triage)</label><select id="qwenPlanner"></select></div>
-        <div><label for="qwenCoder">Coder</label><select id="qwenCoder"></select></div>
-        <div><label for="qwenTester">Tester</label><select id="qwenTester"></select></div>
-        <div><label for="qwenReviewer">Reviewer</label><select id="qwenReviewer"></select></div>
-      </div>
-      <div id="qwenModelsInfo" role="status" style="margin-top:6px;color:var(--muted);font-size:11px">
-        Models switch when each role starts. Choosing one does not load it now.
-      </div>
-    </fieldset>
     </section>
     <section class="settings-group">
       <h3>Runtime &amp; sandbox</h3>
@@ -240,6 +237,22 @@ DASHBOARD_HTML = """<!doctype html>
     </form>
     <div id="sandboxMsg" role="status" style="margin-top:6px;font-size:12px;color:var(--muted)"></div>
     <pre id="doctorOut" style="display:none;margin-top:10px"></pre>
+    </section>
+    </div>
+    <div class="settings-column">
+    <section class="settings-group" aria-label="Local Qwen models">
+      <fieldset style="border:1px solid var(--border);border-radius:8px;margin:10px 0;padding:8px">
+      <legend>Local Qwen models</legend>
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+        <div><label for="qwenPlanner">Planner (and Triage)</label><select id="qwenPlanner"></select></div>
+        <div><label for="qwenCoder">Coder</label><select id="qwenCoder"></select></div>
+        <div><label for="qwenTester">Tester</label><select id="qwenTester"></select></div>
+        <div><label for="qwenReviewer">Reviewer</label><select id="qwenReviewer"></select></div>
+      </div>
+      <div id="qwenModelsInfo" role="status" style="margin-top:6px;color:var(--muted);font-size:11px">
+        Models switch when each role starts. Choosing one does not load it now.
+      </div>
+    </fieldset>
     </section>
     <section class="settings-group">
       <h3>Cloud Codex &amp; publishing</h3>
@@ -269,6 +282,7 @@ DASHBOARD_HTML = """<!doctype html>
 
     </div>
     </section>
+    </div>
   </div>
 </dialog>
 <script>
