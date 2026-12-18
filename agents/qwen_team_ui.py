@@ -314,7 +314,7 @@ DASHBOARD_HTML = """<!doctype html>
   .brand-name { display:flex; align-items:center; gap:10px; min-width:0; }
   .panel-close { display:inline-flex; align-items:center; justify-content:center; padding:6px; }
   .topbar-leading { display:flex; gap:7px; align-items:center; }
-  .queue-panel { padding:4px 0; }
+  .queue-panel { padding:12px 20px 18px; }
   .queue-panel .hint { margin:5px 0; }
   .queue-job { padding:7px 0; border-top:1px solid var(--border); overflow-wrap:anywhere; }
   .queue-job .row { margin-top:3px; gap:3px; }
@@ -524,6 +524,7 @@ DASHBOARD_HTML = """<!doctype html>
       <button id="searchButton" class="quiet" type="button" onclick="openSearch()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>Search</button>
       <button id="settingsButton" class="quiet" type="button" onclick="openSettings()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 3h4l.5 3 2.4 1.4 2.8-1 2 3.5-2.3 2v2.7l2.3 2-2 3.5-2.8-1-2.4 1.4-.5 2.5h-4l-.5-2.5-2.4-1.4-2.8 1-2-3.5 2.3-2v-2.7l-2.3-2 2-3.5 2.8 1L9.5 6z" transform="translate(0 -1)"/><circle cx="12" cy="12" r="3"/></svg>Settings</button>
       <button id="toolsButton" class="quiet" type="button" onclick="openTools()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"/></svg>Tools</button>
+      <button id="queueButton" class="quiet" type="button" aria-haspopup="dialog" aria-controls="queueDialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span id="queueTitle">GPU queue</span></button>
     </nav>
     <div class="history-head" id="historyTitle">Recent runs</div>
     <div id="runsBody" class="history" aria-labelledby="historyTitle"><p class="empty">No runs yet</p></div>
@@ -597,7 +598,6 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="run-detail-tabs" role="tablist" aria-label="Run detail views">
           <button id="timelineTab" type="button" class="quiet" role="tab" aria-selected="true" aria-controls="timelineView">Timeline &amp; QA</button>
           <button id="changesTab" type="button" class="quiet" role="tab" aria-selected="false" aria-controls="changesView" tabindex="-1">Changes</button>
-          <button id="queueTitle" type="button" class="quiet" role="tab" aria-selected="false" aria-controls="queueView" tabindex="-1">GPU queue</button>
         </div>
         <div id="timelineView" role="tabpanel" aria-labelledby="timelineTab">
       <p id="runPanelEmpty" class="hint">Select a run from Recent runs to see its timeline and QA evidence.</p>
@@ -636,13 +636,6 @@ DASHBOARD_HTML = """<!doctype html>
           </div>
           </div>
         </div>
-    <div id="queueView" class="queue-panel" role="tabpanel" aria-labelledby="queueTitle" hidden>
-      <p class="hint">Local-only · No cloud, public search, or publishing.</p>
-      <p id="queueState" class="hint">Loading queue…</p>
-      <button id="queueControl" type="button" class="secondary queue-control" disabled>Resume queue</button>
-      <p id="queueMessage" class="message" role="status"></p>
-      <div id="queueList"></div>
-    </div>
       </div>
       <div class="pane-resize" id="resizeRunPanel" role="separator" aria-label="Run details width" aria-controls="runPanel" aria-orientation="vertical" tabindex="0" title="Drag or use arrow keys to resize. Double-click to reset."></div>
     </aside>
@@ -704,6 +697,21 @@ DASHBOARD_HTML = """<!doctype html>
       <input id="toolFilter" type="search" placeholder="GitHub, issue, web..." maxlength="120" autocomplete="off">
       <div id="toolsEntries" class="tools-entries"></div>
     </section>
+  </div>
+</dialog>
+
+<dialog id="queueDialog" aria-labelledby="queueHeading">
+  <header class="settings-head">
+    <h2 id="queueHeading">GPU queue</h2>
+    <form method="dialog"><button type="submit" class="quiet" aria-label="Close GPU queue" autofocus>&times;</button></form>
+  </header>
+  <div class="queue-panel">
+      <p class="hint">Local-only · No cloud, public search, or publishing.</p>
+      <p id="queueState" class="hint">Loading queue…</p>
+      <button id="queueControl" type="button" class="secondary queue-control" disabled>Resume queue</button>
+      <p id="queueMessage" class="message" role="status"></p>
+      <p id="queueEmpty" class="hint" hidden>No queued jobs.</p>
+      <div id="queueList"></div>
   </div>
 </dialog>
 
@@ -1565,6 +1573,7 @@ async function loadQwenModels() {
   }
   updateComposerHints();
 }
+const queueDialog = document.getElementById('queueDialog');
 const queueList = document.getElementById('queueList');
 const queueControl = document.getElementById('queueControl');
 const queueMessage = document.getElementById('queueMessage');
@@ -1576,6 +1585,7 @@ function showJobQueue(snapshot) {
   queuePaused = snapshot.paused;
   const jobs = snapshot.jobs || [];
   const waiting = jobs.filter(job => job.status === 'queued');
+  document.getElementById('queueEmpty').hidden = jobs.length > 0;
   document.getElementById('queueTitle').textContent = 'GPU queue' + (waiting.length ? ' (' + waiting.length + ')' : '');
   document.getElementById('queueState').textContent = queuePaused ? 'Paused until you choose Resume queue.' : 'Running when GPU is free.';
   queueControl.disabled = queuePending;
@@ -1643,6 +1653,11 @@ async function changeJobQueue(payload) {
     queueControl.disabled = false;
   }
 }
+function openGpuQueue() {
+  if (!queueDialog.open) queueDialog.showModal();
+  refreshJobQueue();
+}
+document.getElementById('queueButton').addEventListener('click', openGpuQueue);
 queueControl.addEventListener('click', () => changeJobQueue({action:queuePaused ? 'resume' : 'pause'}));
 document.getElementById('enqueueRun').addEventListener('click', async () => {
   const msg = document.getElementById('launchMsg');
@@ -1661,11 +1676,7 @@ document.getElementById('enqueueRun').addEventListener('click', async () => {
     enable_pr:document.getElementById('enablePrChk').checked,
     public_repo_confirmed:document.getElementById('publicRepoConsent').checked,
   });
-  if (added) {
-    showRunDetailTab('queue');
-    setRunPanel(true);
-    document.getElementById('runPanelScroll').scrollTop = 0;
-  }
+  if (added) openGpuQueue();
   submittedRunId = null;
   msg.className = added ? 'message' : 'message error';
   msg.textContent = added ? (queuePaused ? 'Added to the paused GPU queue. Choose Resume queue to start.' : 'Added to the GPU queue.') : (queueMessage.textContent || 'Queue operation already in progress.');
@@ -1943,7 +1954,6 @@ async function loadChangesView() {
 const detailTabs = [
   ['timeline', timelineTab, timelineView],
   ['changes', changesTab, changesView],
-  ['queue', document.getElementById('queueTitle'), document.getElementById('queueView')],
 ];
 function updateRunDetailContext() {
   for (const id of ['detailCard', 'timelineContent', 'changesContent']) {
@@ -1961,7 +1971,6 @@ function showRunDetailTab(view) {
     panel.hidden = !selected;
   }
   if (view === 'changes') loadChangesView();
-  if (view === 'queue') refreshJobQueue();
 }
 for (const [index, [name, tab]] of detailTabs.entries()) {
   tab.addEventListener('click', () => showRunDetailTab(name));
