@@ -212,8 +212,21 @@ DASHBOARD_HTML = """<!doctype html>
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
   [hidden] { display:none !important; }
-  .app { display:grid; grid-template-columns:250px minmax(0,1fr); min-height:100dvh; }
-  .rail { position:sticky; top:0; height:100dvh; overflow:auto; background:var(--side); border-right:1px solid var(--border); padding:18px 13px; }
+  .app { display:grid; grid-template-columns:var(--left-width,250px) minmax(0,1fr); min-height:100dvh; }
+  .app.sidebar-collapsed { grid-template-columns:minmax(0,1fr); }
+  .rail { position:sticky; top:0; height:100dvh; min-width:0; background:var(--side); border-right:1px solid var(--border); }
+  .rail-content { height:100%; overflow:auto; padding:18px 13px; }
+  .rail .brand { justify-content:space-between; }
+  .brand-name { display:flex; align-items:center; gap:10px; min-width:0; }
+  .panel-close { display:inline-flex; align-items:center; justify-content:center; padding:6px; }
+  .topbar-leading { display:flex; gap:7px; align-items:center; }
+  .pane-resize { position:absolute; z-index:1; top:0; bottom:0; width:10px; cursor:col-resize; touch-action:none; border-radius:3px; }
+  .pane-resize::after { content:""; position:absolute; top:50%; left:50%; width:3px; height:38px; border-radius:4px; background:#aaa; transform:translate(-50%,-50%); }
+  .pane-resize:hover, .pane-resize:focus-visible, .pane-resize.is-dragging { background:#ddd; }
+  .pane-resize:focus-visible { outline-offset:-2px; }
+  #resizeSidebar { right:0; }
+  #resizeRunPanel { left:0; }
+  body.resizing-panes { user-select:none; cursor:col-resize; }
   .brand { display:flex; align-items:center; gap:10px; padding:3px 8px 20px; font-size:16px; font-weight:720; letter-spacing:-.02em; }
   .brand-mark { display:grid; place-items:center; width:30px; height:30px; border:1px solid var(--border); border-radius:9px; background:var(--paper); font-size:15px; }
   .nav { display:grid; gap:3px; }
@@ -300,7 +313,7 @@ DASHBOARD_HTML = """<!doctype html>
   .pill.err { background:#f9e9e9; color:var(--err); }
   .pill.warn { background:#fff3e2; color:var(--warn); }
   .work-layout { display:grid; grid-template-columns:minmax(0,1fr); align-items:start; }
-  .work-layout.details-open { grid-template-columns:minmax(0,1fr) clamp(340px,32vw,470px); }
+  .work-layout.details-open { grid-template-columns:minmax(0,1fr) min(var(--right-width,400px),max(280px,calc(100% - 340px))); }
   .run-inspector { position:sticky; top:0; height:calc(100dvh - 55px); min-width:0; display:grid; grid-template-rows:auto minmax(0,1fr); background:var(--paper); border-left:1px solid var(--border); }
   .inspector-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 13px 10px 17px; border-bottom:1px solid var(--border); }
   .inspector-bar h2 { font-size:14px; }
@@ -309,7 +322,7 @@ DASHBOARD_HTML = """<!doctype html>
   .inspector-scroll .hint { overflow-wrap:anywhere; }
   @media (max-width:1050px) {
     .work-layout.details-open { grid-template-columns:minmax(0,1fr); }
-    .run-inspector { position:fixed; z-index:5; inset:0 0 0 auto; width:min(435px,100%); height:100dvh; box-shadow:-12px 0 32px #1112; }
+    .run-inspector { position:fixed; z-index:5; inset:0 0 0 auto; width:min(var(--right-width,400px),100%); height:100dvh; box-shadow:-12px 0 32px #1112; }
   }
   .detail-head, .settings-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   h2 { margin:0; font-size:17px; letter-spacing:-.02em; }
@@ -352,7 +365,9 @@ DASHBOARD_HTML = """<!doctype html>
   .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
   @media (max-width:700px) {
     .app { grid-template-columns:minmax(0,1fr); }
-    .rail { position:static; height:auto; max-height:210px; border-right:0; border-bottom:1px solid var(--border); padding:10px; }
+    .rail { position:static; height:auto; border-right:0; border-bottom:1px solid var(--border); }
+    .rail-content { max-height:210px; padding:10px; }
+    #resizeSidebar, #resizeRunPanel { display:none; }
     .brand { padding:0 6px 6px; }
     .nav { display:flex; }
     .nav button { width:auto; }
@@ -366,9 +381,15 @@ DASHBOARD_HTML = """<!doctype html>
 </style>
 </head>
 <body>
-<div class="app">
-  <aside class="rail" aria-label="Navigation and recent runs">
-    <div class="brand"><span class="brand-mark" aria-hidden="true">Q</span>Qwen Team</div>
+<div class="app" id="appShell">
+  <aside class="rail" id="sidebar" aria-label="Navigation and recent runs">
+  <div class="rail-content">
+    <div class="brand">
+      <span class="brand-name"><span class="brand-mark" aria-hidden="true">Q</span>Qwen Team</span>
+      <button class="quiet panel-close" id="collapseSidebar" type="button" aria-label="Collapse sidebar" title="Collapse sidebar">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m16 7-5 5 5 5m-6-10-5 5 5 5"/></svg>
+      </button>
+    </div>
     <nav class="nav" aria-label="Actions">
       <button class="quiet" type="button" onclick="newTask()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New task</button>
       <button id="searchButton" class="quiet" type="button" onclick="openSearch()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>Search</button>
@@ -376,11 +397,18 @@ DASHBOARD_HTML = """<!doctype html>
     </nav>
     <div class="history-head" id="historyTitle">Recent runs</div>
     <div id="runsBody" class="history" aria-labelledby="historyTitle"><p class="empty">No runs yet</p></div>
+  </div>
+  <div class="pane-resize" id="resizeSidebar" role="separator" aria-label="Sidebar width" aria-controls="sidebar" aria-orientation="vertical" tabindex="0" title="Drag or use arrow keys to resize. Double-click to reset."></div>
   </aside>
 
   <div class="workspace">
     <header class="topbar">
-      <div class="runtime-mini" role="status"><span id="runtimeDot" class="dot" aria-hidden="true"></span><span id="runtimeMini">Checking runtime...</span></div>
+      <div class="topbar-leading">
+        <button class="secondary detail-toggle" id="expandSidebar" type="button" aria-controls="sidebar" aria-expanded="false" hidden>
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/></svg>Sidebar
+        </button>
+        <div class="runtime-mini" role="status"><span id="runtimeDot" class="dot" aria-hidden="true"></span><span id="runtimeMini">Checking runtime...</span></div>
+      </div>
       <div class="row">
         <span id="stopBadge" class="pill ok">STOP: OFF</span>
         <button type="button" class="danger" onclick="setStop(true)">Emergency STOP</button>
@@ -444,6 +472,7 @@ DASHBOARD_HTML = """<!doctype html>
         <details><summary id="detailTitle">Technical details</summary><pre id="detailOut"></pre></details>
       </section>
       </div>
+      <div class="pane-resize" id="resizeRunPanel" role="separator" aria-label="Run details width" aria-controls="runPanel" aria-orientation="vertical" tabindex="0" title="Drag or use arrow keys to resize. Double-click to reset."></div>
     </aside>
     </div>
   </div>
@@ -662,6 +691,101 @@ function updateComposerHints() {
 const runPanel = document.getElementById('runPanel');
 const runPanelToggle = document.getElementById('runPanelToggle');
 const collapseRunPanel = document.getElementById('collapseRunPanel');
+const appShell = document.getElementById('appShell');
+const workspaceGrid = document.getElementById('workLayout');
+const sidebar = document.getElementById('sidebar');
+const sidebarClose = document.getElementById('collapseSidebar');
+const sidebarOpen = document.getElementById('expandSidebar');
+function readPanePreference(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function savePanePreference(key, value) {
+  try { localStorage.setItem(key, String(value)); } catch { /* storage may be unavailable */ }
+}
+function setSidebar(open, moveFocus = false) {
+  sidebar.hidden = !open;
+  appShell.classList.toggle('sidebar-collapsed', !open);
+  sidebarOpen.hidden = open;
+  sidebarOpen.setAttribute('aria-expanded', String(open));
+  if (moveFocus) (open ? sidebarClose : sidebarOpen).focus({preventScroll:true});
+  savePanePreference('qwen.sidebarCollapsed', !open);
+}
+sidebarClose.addEventListener('click', () => setSidebar(false, true));
+sidebarOpen.addEventListener('click', () => setSidebar(true, true));
+setSidebar(readPanePreference('qwen.sidebarCollapsed') !== 'true');
+
+const paneSpecs = [
+  {key:'left', element:sidebar, handle:document.getElementById('resizeSidebar'), direction:1, initial:250, min:180, max:430},
+  {key:'right', element:runPanel, handle:document.getElementById('resizeRunPanel'), direction:-1, initial:400, min:280, max:680},
+];
+const desktopPanes = window.matchMedia('(min-width:1051px)');
+function constrainWidth(spec, width) {
+  const available = spec.key === 'left' ? spec.max
+    : desktopPanes.matches ? workspaceGrid.clientWidth - 340 : document.documentElement.clientWidth;
+  const max = Math.max(spec.min, Math.min(spec.max, available));
+  return [Math.round(Math.max(spec.min, Math.min(max, width))), max];
+}
+function paintPaneWidths() {
+  // Left is applied first because it changes the width available to the right.
+  for (const spec of paneSpecs) {
+    const [width, max] = constrainWidth(spec, spec.wanted);
+    appShell.style.setProperty('--' + spec.key + '-width', width + 'px');
+    spec.handle.setAttribute('aria-valuemin', String(spec.min));
+    spec.handle.setAttribute('aria-valuemax', String(max));
+    spec.handle.setAttribute('aria-valuenow', String(width));
+  }
+}
+for (const spec of paneSpecs) {
+  const storageKey = 'qwen.' + spec.key + 'Width';
+  const saved = Number(readPanePreference(storageKey));
+  spec.wanted = saved >= spec.min && saved <= spec.max ? saved : spec.initial;
+  const changeWidth = value => {
+    spec.wanted = constrainWidth(spec, value)[0];
+    paintPaneWidths();
+  };
+  const persist = () => savePanePreference(storageKey, spec.wanted);
+  const {handle} = spec;
+  let drag = null;
+  handle.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || drag !== null) return;
+    drag = {id:event.pointerId, x:event.clientX, width:spec.element.getBoundingClientRect().width};
+    handle.setPointerCapture(event.pointerId);
+    handle.focus({preventScroll:true});
+    handle.classList.add('is-dragging');
+    document.body.classList.add('resizing-panes');
+    event.preventDefault();
+  });
+  handle.addEventListener('pointermove', event => {
+    if (drag?.id === event.pointerId) changeWidth(drag.width + spec.direction * (event.clientX - drag.x));
+  });
+  handle.addEventListener('lostpointercapture', event => {
+    if (drag?.id !== event.pointerId) return;
+    drag = null;
+    handle.classList.remove('is-dragging');
+    document.body.classList.remove('resizing-panes');
+    persist();
+  });
+  handle.addEventListener('keydown', event => {
+    const width = spec.element.getBoundingClientRect().width;
+    const factor = event.shiftKey ? 40 : 12;
+    const sizes = {ArrowLeft:width - spec.direction * factor, ArrowRight:width + spec.direction * factor,
+      Home:spec.min, End:spec.max};
+    if (!Object.hasOwn(sizes, event.key)) return;
+    event.preventDefault();
+    changeWidth(sizes[event.key]);
+    persist();
+  });
+  handle.addEventListener('dblclick', () => {
+    spec.wanted = spec.initial;
+    paintPaneWidths();
+    persist();
+  });
+}
+window.addEventListener('resize', paintPaneWidths);
+window.addEventListener('load', paintPaneWidths, {once:true});
+new ResizeObserver(paintPaneWidths).observe(workspaceGrid);
+paintPaneWidths();
+
 function setRunPanel(open, moveFocus = false) {
   runPanel.hidden = !open;
   document.getElementById('workLayout').classList.toggle('details-open', open);
