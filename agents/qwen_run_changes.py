@@ -99,13 +99,21 @@ def _find_run(recent_path: Path, run_id: str) -> tuple[dict, Path, Path, dict]:
 
 
 def _worktree(repo: Path, run_id: str, state: dict) -> Path:
-    no_worktree = state.get("use_worktree") is False
-    expected = repo if no_worktree else repo / ".git" / "qwen-worktrees" / f"qwen-{run_id}"
-    if expected.resolve() != expected or _repository_path(state.get("workspace_dir")) != expected or not expected.is_dir():
+    repo_common, clipped = _git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4_096)
+    if clipped:
+        raise ValueError("Could not identify the original Git repository.")
+    git_common = _repository_path(repo_common.decode("utf-8").strip())
+    expected = _repository_path(state.get("workspace_dir"))
+    if state.get("use_worktree") is False:
+        permitted = (repo,)
+    else:
+        name = f"qwen-{run_id}"
+        permitted = (qwen_team.worktree_root(repo) / name, git_common / "qwen-worktrees" / name)
+    if expected not in permitted or not expected.is_dir() or Path(state["workspace_dir"]) != expected:
         raise ValueError("The original local run worktree is no longer available.")
     # Use a registered checkout of this repository, not a different repo in the expected folder.
     raw, clipped = _git(expected, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 4_096)
-    if clipped or _repository_path(raw.decode("utf-8").strip()) != repo / ".git":
+    if clipped or _repository_path(raw.decode("utf-8").strip()) != git_common:
         raise ValueError("The run worktree no longer belongs to the recorded repository.")
     branch, clipped = _git(expected, ["symbolic-ref", "--quiet", "--short", "HEAD"], 1_024)
     if clipped or branch.decode("utf-8").strip() != f"qwen/{run_id}":

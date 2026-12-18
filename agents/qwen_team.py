@@ -686,6 +686,14 @@ def _git(repo_or_ws: Path, args: list[str], timeout: int = 30) -> dict[str, Any]
     return qwen_agent._run_process_tree(["git", "-C", str(repo_or_ws), *args], cwd=repo_or_ws, timeout=timeout)
 
 
+def worktree_root(repo: Path) -> Path:
+    """Keep working copies out of the Git metadata blocked by file tools."""
+    root = repo / ".qwen-team" / "worktrees"
+    if root.resolve() != root or qwen_agent._is_blocked_path(root):
+        raise ValueError("The local run worktree directory must not be linked or protected.")
+    return root
+
+
 def prepare_worktree(
     repo_dir: str | Path,
     run_id: str,
@@ -730,13 +738,16 @@ def prepare_worktree(
         raise RuntimeError(f"Unable to resolve base commit in {repo}: {sha_res['stderr'].strip()}")
     base_sha = sha_res["stdout"].strip()
 
+    run_id = validate_run_id(run_id)
     branch = f"qwen/{run_id}"
     extra_env = build_extra_env(repo)
 
     if use_worktree:
-        wt_root = git_common_dir / "qwen-worktrees"
+        wt_root = worktree_root(repo)
         wt_root.mkdir(parents=True, exist_ok=True)
         ws = wt_root / f"qwen-{run_id}"
+        if ws.resolve() != ws:
+            raise ValueError("Linked run worktrees are not supported.")
         if not ws.exists():
             br_exists = _git(repo, ["show-ref", "--verify", f"refs/heads/{branch}"])["exit_code"] == 0
             if br_exists:
@@ -745,7 +756,14 @@ def prepare_worktree(
                 add_res = _git(repo, ["worktree", "add", "-b", branch, str(ws), base_sha])
             if add_res["exit_code"] != 0:
                 raise RuntimeError(f"Failed to create git worktree at {ws}: {add_res['stderr'].strip()}")
+        common = _git(ws, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        current = _git(ws, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        if (common["exit_code"] != 0 or Path(common["stdout"].strip()).resolve() != git_common_dir
+                or current["exit_code"] != 0 or current["stdout"].strip() != branch):
+            raise ValueError("The worktree does not belong to the requested repository and run branch.")
         gd = _git(ws, ["rev-parse", "--git-dir"])
+        if gd["exit_code"] != 0:
+            raise RuntimeError("Could not resolve the run worktree metadata.")
         wt_gitdir = Path(gd["stdout"].strip())
         if not wt_gitdir.is_absolute():
             wt_gitdir = (ws / wt_gitdir).resolve()
@@ -2699,21 +2717,20 @@ def clean_runs(
     if gcd_res["exit_code"] == 0:
         raw_gcd = gcd_res["stdout"].strip()
         gcd = Path(raw_gcd) if Path(raw_gcd).is_absolute() else (repo / raw_gcd).resolve()
-        wt_root = gcd / "qwen-worktrees"
-        if wt_root.exists():
-            wt_dirs = sorted(
-                [p for p in wt_root.iterdir() if p.is_dir() and p.name.startswith("qwen-")],
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for idx, p in enumerate(wt_dirs):
-                rid = p.name[len("qwen-") :]
-                if rid == active_run_id or idx < keep:
-                    continue
-                if p.stat().st_mtime < cutoff:
-                    _git(repo, ["worktree", "remove", "--force", str(p)])
+        roots = [worktree_root(repo), gcd / "qwen-worktrees"]
+        eligible = [
+            p for root in roots if root.is_dir() and root.resolve() == root
+            for p in root.iterdir()
+            if p.is_dir() and p.resolve() == p and p.name.startswith("qwen-")
+        ]
+        for idx, p in enumerate(sorted(eligible, key=lambda p: p.stat().st_mtime, reverse=True)):
+            if p.name[len("qwen-"):] == active_run_id or idx < keep:
+                continue
+            if p.stat().st_mtime < cutoff:
+                result = _git(repo, ["worktree", "remove", "--force", str(p)])
+                if result["exit_code"] == 0:
                     removed_worktrees.append(str(p))
-            _git(repo, ["worktree", "prune"])
+        _git(repo, ["worktree", "prune"])
 
     runs_root = repo / ".qwen-team" / "runs"
     if runs_root.exists():

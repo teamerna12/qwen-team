@@ -787,6 +787,13 @@ def _parse_direct_argv(
     if not Path(exe).is_absolute():
         search_path = (extra_env or {}).get("PATH") or os.environ.get("PATH")
         resolved = shutil.which(exe, path=search_path)
+        if os.name == "nt" and _normalize_exe_token(exe) == "python":
+            # Windows Store execution aliases can appear on PATH without an interpreter.
+            if not resolved or "windowsapps" in str(resolved).lower():
+                interpreter = Path(sys.executable).resolve() if sys.executable else None
+                if not interpreter or not interpreter.is_file() or "windowsapps" in str(interpreter).lower():
+                    raise ValueError("No usable Python interpreter was found for the Windows runner.")
+                resolved = str(interpreter)
         if resolved:
             rp = Path(resolved).resolve()
             if workspace is not None:
