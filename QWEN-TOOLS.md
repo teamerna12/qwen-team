@@ -11,3 +11,8 @@ The Tools icon is from Tabler Icons v3.36.1; license: [third_party/tabler-icons/
 ## Optional Planner search of public GitHub repositories
 
 In Settings → Public GitHub search, enter public keywords and explicitly approve them for the next run. During planning, Qwen may call `SearchPublicGitHub` with no arguments. The only outbound request uses the exact approved keywords (normalized spaces), plus a fixed public-only filter, sent to the official GitHub repository search API without a token. No files, prompts, model-generated keywords, account credentials, code retrieval, cloning, or repository writes are part of this tool. It returns at most five repositories (public links and minimal metadata), does not fetch their contents, and reuses one response if the tool is called again. It is off by default, is cleared after an accepted run, and does not send again when a run is resumed. Public API rate limits apply. The existing GitHub MCP and SearXNG integrations are separate.
+
+
+## Reviewed Draft PR publishing in the dashboard
+
+Dashboard runs with GitHub publishing enabled still stop after making their local commit. Use Changes to inspect the exact diff and record a decision. Recording Approve does not send anything to GitHub. A separate Publish reviewed draft action is required, and the run rechecks the recorded approval, unchanged branch/worktree and GitHub origin before any write. GitHub publishing remains off by default. The existing direct CLI workflow is separate from dashboard approval.

@@ -42,6 +42,7 @@ POLICY_PATH = ROOT_DIR / "qwen-team-policy.json"
 GPU_LOCK_PATH = ROOT_DIR / ".gpu.lock"
 STOP_LATCH_PATH = ROOT_DIR / "STOP"
 RECENT_RUNS_PATH = ROOT_DIR / ".qwen-team-recent.json"
+DASHBOARD_REVIEW_ENV = "QWEN_DASHBOARD_REQUIRE_REVIEW"
 
 RECOMMENDED_CODEX_MODELS: tuple[tuple[str, str], ...] = (
     ("gpt-6.3-astra", "GPT-6.3 Astra"),
@@ -1031,6 +1032,7 @@ class RunContext:
     started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
     stage_runtime: dict[str, str] = dataclasses.field(default_factory=dict, init=False)
     public_repo_query: str = ""
+    reviewed_publish_revision: str = ""
 
     def audit(self, event: dict[str, Any]) -> None:
         rec = {"timestamp": _utc_now(), "run_id": self.run_id, **event}
@@ -1958,6 +1960,31 @@ def _unverified_run(ctx: RunContext, reason: str) -> dict[str, Any]:
     }
 
 
+def _reviewed_origin(workspace: Path) -> tuple[str, str]:
+    """Only accept a single push destination on GitHub, with no embedded credential."""
+    result = _git(workspace, ["remote", "get-url", "--push", "--all", "origin"], timeout=8)
+    urls = result["stdout"].strip().splitlines()
+    if result["exit_code"] != 0 or len(urls) != 1:
+        raise ValueError("Draft publishing needs one GitHub origin push destination.")
+    url = urls[0]
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)", url)
+    if not match:
+        raise ValueError("For reviewed publishing, origin must be github.com over HTTPS or SSH without embedded credentials.")
+    repo_name = match.group(1).removesuffix(".git")
+    if repo_name.rsplit("/", 1)[-1] in ("", ".", ".."):
+        raise ValueError("Invalid GitHub origin repository.")
+    return repo_name, hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
+def _pause_for_publish(ctx: RunContext, reason: str) -> dict[str, Any]:
+    ctx.state["stage"] = "publish"
+    ctx.state["status"] = "paused"
+    ctx.state["pause_reason"] = reason
+    ctx.save_state()
+    return {"run_id": ctx.run_id, "status": "paused", "reason": reason,
+            "branch": ctx.branch, "workspace_dir": str(ctx.workspace_dir)}
+
+
 def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
     ctx.check_stop_or_budget()
     ctx.state["stage"] = "publish"
@@ -1990,6 +2017,10 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
         )
 
     pub = ctx.state.setdefault("publish_state", {"committed_sha": None, "pushed": False, "pr_url": None})
+    gated = not ctx.no_pr and (bool(pub.get("review_required")) or os.environ.get(DASHBOARD_REVIEW_ENV) == "1")
+    if gated and not pub.get("review_required"):
+        pub["review_required"] = True
+        ctx.save_state()
 
     # 1. Idempotent commit
     if not pub.get("committed_sha"):
@@ -2043,9 +2074,35 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
             "workspace_dir": str(ctx.workspace_dir),
         }
 
+    target_repo = ""
+    if gated:
+        try:
+            target_repo, target_id = _reviewed_origin(ctx.workspace_dir)
+            if not pub.get("review_origin_id"):
+                pub["review_origin_id"] = target_id
+                pub["review_target"] = target_repo
+            elif pub["review_origin_id"] != target_id:
+                return _pause_for_publish(ctx, "GitHub origin changed after the local commit. Start a new run before publishing.")
+            if not ctx.reviewed_publish_revision:
+                return _pause_for_publish(ctx, "Local commit ready. Review Changes, then explicitly choose Publish reviewed draft.")
+            from qwen_run_changes import has_matching_approval
+
+            decision = json.loads((ctx.run_dir / "human_review.json").read_text(encoding="utf-8"))
+            if (decision.get("fingerprint") != ctx.reviewed_publish_revision
+                    or not has_matching_approval(ctx.repo_dir, ctx.run_dir, ctx.base_sha, pub["committed_sha"])):
+                return _pause_for_publish(ctx, "Review no longer matches this diff. Approve the exact changes again.")
+            actual = _git(ctx.workspace_dir, ["rev-parse", "HEAD"], timeout=8)
+            if actual["exit_code"] != 0 or actual["stdout"].strip() != pub["committed_sha"] or _list_porcelain_files(ctx.workspace_dir):
+                return _pause_for_publish(ctx, "The branch or worktree changed after review. Start a new run before publishing.")
+        except (OSError, ValueError, AttributeError, KeyError, ImportError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) and str(exc).startswith(("Draft publishing", "For reviewed", "Invalid GitHub origin")) else "Cannot validate the approved diff or destination; no GitHub write was attempted."
+            return _pause_for_publish(ctx, message)
+
     # 2. Idempotent push
+    ctx.check_stop_or_budget()
     if not pub.get("pushed"):
-        push_res = _git(ctx.workspace_dir, ["push", "-u", "origin", ctx.branch], timeout=60)
+        push_args = ["push", "origin", f'{pub["committed_sha"]}:refs/heads/{ctx.branch}'] if gated else ["push", "-u", "origin", ctx.branch]
+        push_res = _git(ctx.workspace_dir, push_args, timeout=60)
         if push_res["exit_code"] != 0:
             ctx.state["status"] = "paused"
             ctx.state["pause_reason"] = f"git push failed: {push_res['stderr'].strip()}"
@@ -2055,6 +2112,7 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
         ctx.save_state()
 
     # 3. Idempotent gh pr create --draft
+    ctx.check_stop_or_budget()
     if not pub.get("pr_url"):
         gh = resolve_gh_exe()
         if not gh:
@@ -2066,8 +2124,11 @@ def stage_publish_pr(ctx: RunContext) -> dict[str, Any]:
         body_file = ctx.run_dir / "pr_body.md"
         if not body_file.exists():
             atomic_write_text(body_file, f"Automated draft PR for task:\n\n{ctx.task}\n")
+        pr_args = [gh, "pr", "create", "--draft", "--title", title, "--body-file", str(body_file)]
+        if gated:
+            pr_args += ["--repo", target_repo, "--head", ctx.branch]
         pr_res = qwen_agent._run_process_tree(
-            [gh, "pr", "create", "--draft", "--title", title, "--body-file", str(body_file)],
+            pr_args,
             cwd=ctx.workspace_dir,
             timeout=60,
         )
@@ -2491,7 +2552,10 @@ def resume_pipeline(
     base_url: str = qwen_agent.DEFAULT_BASE_URL,
     lock_path: Path = GPU_LOCK_PATH,
     stop_latch_path: Path = STOP_LATCH_PATH,
+    reviewed_publish_revision: str = "",
 ) -> dict[str, Any]:
+    if reviewed_publish_revision and not re.fullmatch(r"[a-f0-9]{64}", reviewed_publish_revision):
+        raise ValueError("Invalid reviewed diff revision.")
     if qwen_agent.is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir is blocked: {workspace_dir}")
     rid = validate_run_id(run_id)
@@ -2503,6 +2567,9 @@ def resume_pipeline(
     state = json.loads(state_path.read_text(encoding="utf-8"))
     if state.get("status") in ("completed", "held", "failed", "unverified"):
         raise RuntimeError(f"Run '{rid}' is already in terminal state '{state.get('status')}' and cannot be resumed.")
+    if reviewed_publish_revision and (state.get("status") != "paused" or state.get("stage") != "publish"
+                                     or not (state.get("publish_state") or {}).get("review_required")):
+        raise ValueError("This run is not waiting for reviewed publishing.")
     ws_path = Path(state["workspace_dir"])
     if not ws_path.exists() or not ws_path.is_dir():
         raise RuntimeError(f"Worktree/workspace no longer exists: {ws_path}")
@@ -2536,6 +2603,7 @@ def resume_pipeline(
             codex_model=validate_codex_model(state.get("codex_model")) or None,
             codex_reasoning_effort=validate_codex_effort(state.get("codex_reasoning_effort")) or None,
             stop_latch_path=stop_latch_path,
+            reviewed_publish_revision=reviewed_publish_revision,
             state=state,
         )
         ctx.save_state()
@@ -2677,6 +2745,7 @@ def main() -> None:
     p_res = sub.add_parser("resume", help="Resume a paused or stopped run")
     p_res.add_argument("--run-id", required=True)
     p_res.add_argument("--cwd", default=os.getcwd())
+    p_res.add_argument("--reviewed-publish-revision", default="")
     p_res.add_argument("--json", action="store_true")
 
     p_doc = sub.add_parser("doctor", help="Run preflight diagnostics")
@@ -2766,7 +2835,8 @@ def main() -> None:
         sys.exit(0 if res.get("status") in ("completed", "held", "unverified") else 1)
 
     if args.cmd == "resume":
-        res = resume_pipeline(workspace_dir=args.cwd, run_id=args.run_id)
+        res = resume_pipeline(workspace_dir=args.cwd, run_id=args.run_id,
+                              reviewed_publish_revision=args.reviewed_publish_revision)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         sys.exit(0 if res.get("status") in ("completed", "held", "unverified") else 1)
 

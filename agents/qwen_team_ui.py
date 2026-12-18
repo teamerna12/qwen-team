@@ -729,7 +729,7 @@ DASHBOARD_HTML = """<!doctype html>
     </div>
     <div class="row">
       <label style="margin:0"><input type="checkbox" id="enableCodexChk" style="width:auto" /> Enable Cloud Codex</label>
-      <label style="margin:0"><input type="checkbox" id="enablePrChk" style="width:auto" /> Enable GitHub push / Draft PR</label>
+      <label style="margin:0"><input type="checkbox" id="enablePrChk" style="width:auto" /> Allow reviewed GitHub Draft PR</label>
 
     </div>
     </section>
@@ -931,7 +931,7 @@ function updateComposerHints() {
   const publicSearch = document.getElementById('publicRepoConsent').checked;
   document.getElementById('modeSummary').textContent =
     (codex ? 'Cloud Codex enabled' : publicSearch ? 'Local models' : 'Local only') + ' / ' +
-    (pr ? 'GitHub push and Draft PR enabled' : 'No GitHub push or PR') +
+    (pr ? 'GitHub publishing requires review' : 'No GitHub push or PR') +
     (publicSearch ? ' / Public GitHub search allowed once' : '');
   const repo = document.getElementById('cwdInput').value.trim();
   const repoChip = document.getElementById('repoChip');
@@ -1755,7 +1755,9 @@ class QwenTeamUIServer(ThreadingHTTPServer):
 def _pipeline_environment() -> dict[str, str]:
     """Keep manual integration opt-ins and the dashboard's token out of run children."""
     blocked = {qwen_integrations.GITHUB_TOKEN_ENV, "QWEN_GITHUB_MCP_ENABLED", "QWEN_SEARXNG_ENABLED"}
-    return {k: v for k, v in os.environ.items() if k.upper() not in blocked}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in blocked}
+    env[qwen_team.DASHBOARD_REVIEW_ENV] = "1"
+    return env
 
 
 class QwenTeamUIHandler(BaseHTTPRequestHandler):
@@ -2278,6 +2280,46 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                         "qwen_models": qwen_models,
                     },
                 )
+            return
+
+        if parsed.path.startswith("/api/runs/") and parsed.path.endswith("/publish"):
+            cwd = str(body.get("cwd") or "").strip()
+            revision = body.get("revision")
+            if (self.server.bound_host not in ("127.0.0.1", "localhost", "::1")
+                    or body.get("confirm_publish") is not True or not cwd
+                    or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)):
+                self._send_json(400, {"error":"An approved revision and explicit local publish confirmation are required."})
+                return
+            try:
+                raw = urllib.parse.unquote(parsed.path[len("/api/runs/"):-len("/publish")]).strip("/")
+                rid = qwen_team.validate_run_id(raw)
+                repo = Path(cwd).resolve()
+            except (OSError, ValueError):
+                self._send_json(400, {"error":"Invalid run or repository."})
+                return
+            with self.server.launch_lock:
+                if self._reject_blocked_launch():
+                    return
+                run_dir = repo / ".qwen-team" / "runs" / rid
+                state = _read_run_object(run_dir / "state.json")
+                pub = state.get("publish_state")
+                if (state.get("status") != "paused" or state.get("stage") != "publish"
+                        or not isinstance(pub, dict) or not pub.get("review_required") or not pub.get("review_target")):
+                    self._send_json(409, {"error":"This run is not ready for reviewed GitHub publishing."})
+                    return
+                from qwen_run_changes import has_matching_approval
+
+                review = _read_run_object(run_dir / "human_review.json")
+                if (review.get("fingerprint") != revision
+                        or not has_matching_approval(repo, run_dir, str(state.get("base_sha") or ""), str(pub.get("committed_sha") or ""))):
+                    self._send_json(409, {"error":"Approve the current Changes preview before publishing."})
+                    return
+                cmd = [qwen_team.resolve_python_exe(), str(Path(__file__).resolve().parent / "qwen_team.py"),
+                       "resume", "--run-id", rid, "--cwd", cwd, "--reviewed-publish-revision", revision]
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        stdin=subprocess.DEVNULL, env=_pipeline_environment())
+                self.server.active_proc = proc
+                self._send_json(202, {"run_id":rid, "status":"publish_requested"})
             return
 
         if parsed.path.startswith("/api/runs/") and parsed.path.endswith("/resume"):
