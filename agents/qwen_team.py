@@ -1992,9 +1992,12 @@ def stage_test(ctx: RunContext, attempt: int) -> dict[str, Any]:
                 alias = _prewarm_profile(ctx, profile)
         ctx.stage_model(alias)
 
+        planned_files = "\n".join(f"- {path}" for path in (plan.get("allowed_files") or []))
         with qwen_agent.context_role("tester", lambda ev: ctx.audit({"stage": f'test_{attempt}', **ev})):
             res = qwen_agent.run_coding_task(
                 task=(f"Verify the implementation for task:\n{ctx.task}\n\n"
+                      f"Plan summary: {plan.get('summary') or '(none)'}\n"
+                      f"Files identified by the plan (inspect where relevant):\n{planned_files or '(none)'}\n\n"
                       "You may only create/edit test files matching the allowed test globs. "
                       "Do not weaken existing assertions. Give a short note about test coverage. "
                       "The runner, not your prose, determines the test result."),

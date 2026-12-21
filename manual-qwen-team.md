@@ -81,6 +81,11 @@ In **Settings → Context per model**, enter the requested token windows for the
   - **`Docker`**: รันคำสั่งใน Linux container แบบตัดเน็ต 100% (`--network=none --read-only --cap-drop=ALL --pull=never`) — ต้องเปิด Docker Engine โหมด Linux เช่น Rancher Desktop (`dockerd (moby)`) และตั้งชื่อ image ที่มีอยู่บนเครื่องในช่อง **`Approved local Docker image`** แล้วกด **`Save Docker image`** (ระบบจะตรวจว่า image มีอยู่ในเครื่องจริงโดยไม่แอบ pull ให้เอง)
 - กด **`Run Preflight Doctor`** ก่อนเริ่มงาน เพื่อตรวจ VRAM, โมเดล, Git และ Sandbox (ถ้าได้ `"ok": false` ให้ดู `errors` และแก้ก่อนเริ่มงาน)
 
+#### Context ของแต่ละโมเดล
+- ค่าที่ขอใน `llama-swap.yaml` ยังเท่าเดิม: Qwen4 256K, Flash-Next 64K, Qwen 27B 128K. ตัว Agent ใช้ `n_ctx` ต่อ slot ที่ server รายงานจริงเมื่ออ่านได้ และกันพื้นที่สำหรับคำตอบ; ถ้า endpoint ไม่รองรับ ใช้ค่าประมาณสำรอง
+- เมื่อข้อความใกล้เต็ม จะลองใช้ tokenizer ในเครื่อง แล้วค่อยย่อผลเครื่องมือเก่าเป็นชื่อไฟล์/คำสั่งและข้อความบางส่วน โดยเก็บผลล่าสุดและคำสั่งงานไว้ ถ้ายังไม่พอให้แยกงานเป็นส่วนย่อย
+- `max_context_tokens` ใน policy เป็นเกณฑ์ส่งต่อไป Codex เมื่อเปิด Cloud ไม่ใช่ความจุของโมเดล
+
 ### ส่วนที่ 3: กล่อง `Launch New Run` (ช่องสั่งงาน AI)
 
 **Local Qwen models**: Pick a local model separately for Planner (also Triage), Coder, Tester, and Reviewer. Default keeps the existing routing and fallback. Explicit choices apply only to the new run, are retained on resume, and pause the run if the selected model cannot start instead of switching models silently. Changing a selection does not load a model or enable Cloud Codex.
