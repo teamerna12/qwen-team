@@ -34,6 +34,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qwen_agent  # noqa: E402
+import qwen_project_dashboard  # noqa: E402
 import qwen_job_queue  # noqa: E402
 import qwen_team  # noqa: E402
 import qwen_run_changes  # noqa: E402
@@ -303,13 +304,19 @@ DASHBOARD_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>qwen-team Dashboard</title>
 <style>
-  :root { --bg:#fafafa; --side:#f4f4f4; --paper:#fff; --border:#e5e5e5; --text:#191919; --muted:#606060; --ink:#202020; --ok:#286443; --warn:#865d26; --err:#a8252a; }
+  :root { --bg:#fafafa; --side:#f4f4f4; --paper:#fff; --border:#e5e5e5; --text:#191919; --muted:#606060; --ink:#202020; --ok:#286443; --warn:#865d26; --err:#a8252a; --safety-height:48px; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
   [hidden] { display:none !important; }
-  .app { display:grid; grid-template-columns:var(--left-width,250px) minmax(0,1fr); min-height:100dvh; }
+  .topbar { position:sticky; z-index:20; top:0; height:var(--safety-height); display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:center; gap:6px; padding:4px 14px; background:var(--paper); border-bottom:1px solid var(--border); }
+  .topbar-actions { justify-self:end; min-width:0; }
+  .stop-controls { position:relative; }
+  .stop-controls #stopBadge { position:absolute; right:calc(100% + 7px); top:50%; transform:translateY(-50%); white-space:nowrap; }
+  .stop-controls #emergencyStopButton { white-space:nowrap; min-height:36px; }
+  .stop-controls #clearStopButton { position:absolute; left:calc(100% + 7px); top:50%; transform:translateY(-50%); white-space:nowrap; }
+  .app { display:grid; grid-template-columns:var(--left-width,250px) minmax(0,1fr); min-height:calc(100dvh - var(--safety-height)); }
   .app.sidebar-collapsed { grid-template-columns:minmax(0,1fr); }
-  .rail { position:sticky; top:0; height:100dvh; min-width:0; background:var(--side); border-right:1px solid var(--border); }
+  .rail { position:sticky; top:var(--safety-height); height:calc(100dvh - var(--safety-height)); min-width:0; background:var(--side); border-right:1px solid var(--border); }
   .rail-content { height:100%; overflow:auto; padding:18px 13px; }
   .rail .brand { justify-content:space-between; }
   .brand-name { display:flex; align-items:center; gap:10px; min-width:0; }
@@ -370,9 +377,7 @@ DASHBOARD_HTML = """<!doctype html>
   .history-title { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:580; }
   .history-meta, .empty, .hint { color:var(--muted); font-size:12px; }
   .empty { padding:7px 8px; margin:0; }
-  .workspace { min-width:0; }
-  .topbar { min-height:55px; display:flex; gap:10px; align-items:center; justify-content:space-between; padding:10px 22px; }
-  .topbar .row { margin:0; justify-content:flex-end; }
+  .workspace { --inspector-span:min(var(--right-width,400px),max(280px,calc(100% - 340px))); min-width:0; }
   .detail-toggle { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
   .detail-toggle[aria-expanded="true"] { background:#ededed; }
   .runtime-mini { display:flex; align-items:center; gap:7px; color:var(--muted); font-size:12px; }
@@ -381,11 +386,13 @@ DASHBOARD_HTML = """<!doctype html>
   .dot.err { background:var(--err); }
   button.danger { color:var(--err); border-color:#ecd2d2; background:#fffafa; font-size:12px; }
   button.danger:hover { background:#ffecec; filter:none; }
-  main { width:min(100% - 42px, 740px); margin:clamp(42px,18vh,200px) auto 52px; }
-  .intro { text-align:center; margin-bottom:27px; }
+  main { width:min(100% - 42px, 740px); margin:clamp(24px,8vh,78px) auto 30px; }
+  .intro { text-align:center; margin-bottom:16px; }
   .eyebrow { color:var(--muted); font-size:11px; font-weight:690; letter-spacing:.13em; text-transform:uppercase; }
   h1 { margin:7px 0 4px; font-size:clamp(25px,4vw,35px); font-weight:650; letter-spacing:-.05em; line-height:1.16; }
-  .intro p { margin:10px 0 0; color:var(--muted); }
+  .intro p { margin:6px 0 0; color:var(--muted); }
+  .details-open .intro h1 { font-size:clamp(24px,2.65vw,32px); }
+  .inspector-scroll .run-section { margin-top:12px; }
   .composer { background:var(--paper); border:1px solid var(--border); border-radius:18px; padding:12px; box-shadow:0 2px 8px #11111109; }
   label { display:block; margin:8px 0 4px; color:var(--muted); font-size:12px; font-weight:570; }
   input:not([type=checkbox]), textarea, select { width:100%; min-width:0; background:var(--paper); border:1px solid #d8d8d8; border-radius:8px; padding:8px 10px; }
@@ -419,8 +426,8 @@ DASHBOARD_HTML = """<!doctype html>
   .pill.err { background:#f9e9e9; color:var(--err); }
   .pill.warn { background:#fff3e2; color:var(--warn); }
   .work-layout { display:grid; grid-template-columns:minmax(0,1fr); align-items:start; }
-  .work-layout.details-open { grid-template-columns:minmax(0,1fr) min(var(--right-width,400px),max(280px,calc(100% - 340px))); }
-  .run-inspector { position:sticky; top:0; height:calc(100dvh - 55px); min-width:0; display:grid; grid-template-rows:auto minmax(0,1fr); background:var(--paper); border-left:1px solid var(--border); }
+  .work-layout.details-open { grid-template-columns:minmax(0,1fr) var(--inspector-span); }
+  .run-inspector { position:sticky; top:var(--safety-height); height:calc(100dvh - var(--safety-height)); min-width:0; display:grid; grid-template-rows:auto minmax(0,1fr); background:var(--paper); border-left:1px solid var(--border); }
   .inspector-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 13px 10px 17px; border-bottom:1px solid var(--border); }
   .inspector-bar h2 { font-size:14px; }
   .inspector-scroll { min-width:0; overflow:auto; overscroll-behavior:contain; padding:14px 16px 22px; }
@@ -441,7 +448,7 @@ DASHBOARD_HTML = """<!doctype html>
   .changes-review p { white-space:pre-wrap; overflow-wrap:anywhere; }
   @media (max-width:1050px) {
     .work-layout.details-open { grid-template-columns:minmax(0,1fr); }
-    .run-inspector { position:fixed; z-index:5; inset:0 0 0 auto; width:min(var(--right-width,400px),100%); height:100dvh; box-shadow:-12px 0 32px #1112; }
+    .run-inspector { position:fixed; z-index:5; inset:var(--safety-height) 0 0 auto; width:min(var(--right-width,400px),100%); height:calc(100dvh - var(--safety-height)); box-shadow:-12px 0 32px #1112; }
   }
   .detail-head, .settings-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   h2 { margin:0; font-size:17px; letter-spacing:-.02em; }
@@ -451,6 +458,11 @@ DASHBOARD_HTML = """<!doctype html>
   .run-step { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 10px; align-items:start; padding:8px 10px; border-left:2px solid var(--border); background:#f8f8f8; border-radius:0 7px 7px 0; overflow-wrap:anywhere; }
   .run-step[aria-current] { border-left-color:#474747; background:#f0f0f0; }
   .run-step small { grid-column:1/-1; color:var(--muted); }
+  .step-context { grid-column:1/-1; display:grid; gap:3px; margin-top:4px; }
+  .step-context small { font-variant-numeric:tabular-nums; }
+  .step-context progress { width:100%; height:5px; accent-color:#525252; }
+  .step-context[data-over] progress { accent-color:#a33; }
+
   .step-status { text-align:right; }
   .qa-card { margin:6px 0; padding:8px 10px; border:1px solid var(--border); border-radius:8px; }
   .qa-card summary { cursor:pointer; white-space:normal; overflow-wrap:anywhere; }
@@ -477,6 +489,19 @@ DASHBOARD_HTML = """<!doctype html>
   .perf-gridlines { fill:none; stroke:#e3e3e8; stroke-width:1; }
   .perf-line { fill:none; stroke:#6450a3; stroke-width:1.5; vector-effect:non-scaling-stroke; }
   .perf-point { fill:#6450a3; }
+  #projectDialog { width:min(780px, calc(100vw - 28px)); }
+  .project-body { padding:12px 20px 20px; display:grid; gap:10px; }
+  .project-picker { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:end; }
+  .project-known { display:flex; flex-wrap:wrap; gap:5px; }
+  .project-known button { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .project-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; }
+  .project-header strong { overflow-wrap:anywhere; }
+  .project-steps { list-style:none; display:grid; gap:6px; padding:0; margin:0; }
+  .project-step { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 10px; align-items:center; padding:8px 10px; background:#f7f7f7; border:1px solid var(--border); border-radius:8px; }
+  .project-step p { grid-column:1/-1; margin:0; overflow-wrap:anywhere; }
+  .project-step[data-status="running"] { border-color:#666; }
+  .project-chip { font-size:11px; }
+  @media(max-width:460px) { .project-body { padding-inline:12px; } }
   #toolsDialog { width:min(760px, calc(100vw - 28px)); }
   .tools-content { padding:10px 18px 18px; }
   .tools-content form { padding:12px 0 14px; border-bottom:1px solid var(--border); }
@@ -516,14 +541,40 @@ DASHBOARD_HTML = """<!doctype html>
     .nav button { width:auto; }
     .history-head { padding-top:7px; }
     .history { grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr)); }
-    .topbar { padding:10px 12px; flex-wrap:wrap; }
-    main { margin:35px auto; width:calc(100% - 28px); }
-    .runtime-mini { max-width:115px; }
+    .topbar { padding-inline:8px; }
+    .topbar-leading, .topbar-actions { gap:5px; }
+    .topbar .detail-toggle { min-width:34px; justify-content:center; padding-inline:7px; }
+    .topbar .detail-toggle .toolbar-label, .runtime-mini #runtimeMini {
+      position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap;
+    }
+    main { margin:22px auto; width:calc(100% - 28px); }
+  }
+  @media (max-width:370px) {
+    .topbar { gap:4px; padding-inline:5px; }
+    .stop-controls #emergencyStopButton, .stop-controls #clearStopButton { padding-inline:5px; font-size:11px; }
+    .stop-controls #stopBadge { font-size:9px; right:calc(100% + 4px); }
+    .stop-controls #clearStopButton { left:calc(100% + 4px); }
   }
   @media (max-width:370px) { .composer-bar { align-items:stretch; flex-direction:column; } .run { justify-content:center; } }
 </style>
 </head>
 <body>
+<header class="topbar" aria-label="Workspace controls">
+  <div class="topbar-leading">
+        <button class="secondary detail-toggle" id="expandSidebar" aria-label="Sidebar" title="Sidebar" type="button" aria-controls="sidebar" aria-expanded="false" hidden>
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/></svg><span class="toolbar-label">Sidebar</span>
+        </button>
+        <div class="runtime-mini" role="status"><span id="runtimeDot" class="dot" aria-hidden="true"></span><span id="runtimeMini">Checking runtime...</span></div>
+      </div>
+  <div class="stop-controls" role="group" aria-label="Emergency controls">
+    <span id="stopBadge" class="pill ok" role="status">STOP: OFF</span>
+  <button id="emergencyStopButton" type="button" class="danger" onclick="setStop(true)">Emergency STOP</button>
+  <button id="clearStopButton" type="button" class="secondary" onclick="setStop(false)" hidden>Clear STOP</button>
+  </div>
+  <div class="topbar-actions"><button id="runPanelToggle" aria-label="Run details" title="Run details" type="button" class="secondary detail-toggle" aria-controls="runPanel" aria-expanded="false">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/></svg><span class="toolbar-label">Run details</span>
+        </button></div>
+</header>
 <div class="app" id="appShell">
   <aside class="rail" id="sidebar" aria-label="Navigation and recent runs">
   <div class="rail-content">
@@ -537,6 +588,7 @@ DASHBOARD_HTML = """<!doctype html>
       <button class="quiet" type="button" onclick="newTask()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New task</button>
       <button id="searchButton" class="quiet" type="button" onclick="openSearch()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></svg>Search</button>
       <button id="settingsButton" class="quiet" type="button" onclick="openSettings()"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 3h4l.5 3 2.4 1.4 2.8-1 2 3.5-2.3 2v2.7l2.3 2-2 3.5-2.8-1-2.4 1.4-.5 2.5h-4l-.5-2.5-2.4-1.4-2.8 1-2-3.5 2.3-2v-2.7l-2.3-2 2-3.5 2.8 1L9.5 6z" transform="translate(0 -1)"/><circle cx="12" cy="12" r="3"/></svg>Settings</button>
+      <button id="projectsButton" class="quiet" type="button" onclick="openProjectDialog()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z"/><path d="M7 13h10m-10 3h7"/></svg>Projects</button>
       <button id="toolsButton" class="quiet" type="button" onclick="openTools()" aria-haspopup="dialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"/></svg>Tools</button>
       <button id="queueButton" class="quiet" type="button" aria-haspopup="dialog" aria-controls="queueDialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span id="queueTitle">GPU queue</span></button>
       <button id="performanceButton" class="quiet" type="button" aria-haspopup="dialog" aria-controls="performanceDialog"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 19h18M4 14l5-5 4 4 6-7"/></svg>Performance</button>
@@ -548,22 +600,6 @@ DASHBOARD_HTML = """<!doctype html>
   </aside>
 
   <div class="workspace">
-    <header class="topbar">
-      <div class="topbar-leading">
-        <button class="secondary detail-toggle" id="expandSidebar" type="button" aria-controls="sidebar" aria-expanded="false" hidden>
-          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/></svg>Sidebar
-        </button>
-        <div class="runtime-mini" role="status"><span id="runtimeDot" class="dot" aria-hidden="true"></span><span id="runtimeMini">Checking runtime...</span></div>
-      </div>
-      <div class="row">
-        <span id="stopBadge" class="pill ok">STOP: OFF</span>
-        <button type="button" class="danger" onclick="setStop(true)">Emergency STOP</button>
-        <button id="clearStopButton" type="button" class="secondary" onclick="setStop(false)" hidden>Clear STOP</button>
-        <button id="runPanelToggle" type="button" class="secondary detail-toggle" aria-controls="runPanel" aria-expanded="false">
-          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M15 5v14"/></svg>Run details
-        </button>
-      </div>
-    </header>
     <div class="work-layout" id="workLayout">
     <main>
       <section class="intro" aria-labelledby="composerTitle">
@@ -577,7 +613,7 @@ DASHBOARD_HTML = """<!doctype html>
         <div class="model-lineup" aria-label="Models for this run">
           <button type="button" class="quiet model-chip" id="plannerChip" onclick="openSettings('qwenPlanner')"><span class="model-role">Planner</span><span class="model-value">Default</span><small class="chip-backup" hidden></small></button>
           <button type="button" class="quiet model-chip" id="coderChip" onclick="openSettings('qwenCoder')"><span class="model-role">Coder</span><span class="model-value">Default</span><small class="chip-backup" hidden></small></button>
-          <button type="button" class="quiet model-chip" id="testerChip" onclick="openSettings('qwenTester')"><span class="model-role">QA / Tester</span><span class="model-value">Default</span><small class="chip-backup" hidden></small></button>
+          <button type="button" class="quiet model-chip" id="testerChip" onclick="openSettings('qwenTester')"><span class="model-role">QA / Tester</span><span class="model-value">Test runner</span><small class="chip-backup" hidden></small></button>
           <button type="button" class="quiet model-chip" id="reviewerChip" onclick="openSettings('qwenReviewer')"><span class="model-role">Reviewer</span><span class="model-value">Default</span><small class="chip-backup" hidden></small></button>
           <button type="button" class="quiet model-chip" id="codexChip" onclick="openSettings('enableCodexChk')" data-off><span class="model-role">ChatGPT / Codex</span><span class="model-value">Off</span></button>
         </div>
@@ -619,6 +655,7 @@ DASHBOARD_HTML = """<!doctype html>
         <div id="timelineContent" hidden>
         <section class="run-section" aria-labelledby="timelineHeading">
           <h3 id="timelineHeading">Run timeline</h3>
+          <p class="hint">Input context refreshes every 10 seconds.</p>
           <ol id="runTimeline" class="run-timeline"></ol>
         </section>
         <section class="run-section" aria-labelledby="qaHeading">
@@ -687,6 +724,29 @@ DASHBOARD_HTML = """<!doctype html>
     <span>Close <kbd>Esc</kbd></span><span>Navigate <kbd>&uarr;</kbd> <kbd>&darr;</kbd></span>
     <span>Open <kbd>&crarr;</kbd></span>
   </footer>
+</dialog>
+
+<dialog id="projectDialog" aria-labelledby="projectHeading">
+  <div class="settings-head"><h2 id="projectHeading">Projects</h2><form method="dialog"><button class="quiet" aria-label="Close Projects">✕</button></form></div>
+  <div class="project-body">
+    <form id="projectLookup" class="project-picker">
+      <div><label for="projectFolder">Project repository</label><input id="projectFolder" spellcheck="false" required placeholder="Local folder containing milestones.json"></div>
+      <button class="secondary" type="submit">Open project</button>
+    </form>
+    <div id="projectKnown" class="project-known"></div>
+    <div id="projectMsg" class="hint" role="status">Pick a recent project or enter its folder.</div>
+    <section id="projectView" hidden aria-labelledby="projectName">
+      <div class="project-header">
+        <strong id="projectName"></strong>
+        <span id="projectStatus" class="pill"></span>
+        <label><input id="projectAutoResume" type="checkbox"/> Continue after Qwen Team restarts</label>
+        <button id="projectStart" class="run" type="button">Start project</button>
+      </div>
+      <p id="projectSummary" class="hint"></p>
+      <ol id="projectSteps" class="project-steps"></ol>
+      <p class="hint">Local only. The next milestone starts from the last verified commit. Emergency STOP still applies.</p>
+    </section>
+  </div>
 </dialog>
 
 <dialog id="toolsDialog" aria-labelledby="toolsHeading">
@@ -780,7 +840,7 @@ DASHBOARD_HTML = """<!doctype html>
         <div><label for="qwenCoder">Coder</label><select id="qwenCoder"></select>
           <label class="backup-label" for="qwenCoderBackup">Backup for Coder</label>
           <select class="backup-select" id="qwenCoderBackup"><option value="">Default behavior</option></select></div>
-        <div><label for="qwenTester">Tester</label><select id="qwenTester"></select>
+        <div><label for="qwenTester">Tester model (legacy runs)</label><select id="qwenTester"></select>
           <label class="backup-label" for="qwenTesterBackup">Backup for Tester</label>
           <select class="backup-select" id="qwenTesterBackup"><option value="">Default behavior</option></select></div>
         <div><label for="qwenReviewer">Reviewer</label><select id="qwenReviewer"></select>
@@ -908,6 +968,139 @@ function updateRunViews() {
     inspectRun(selected, false);
   }
 }
+
+const projectDialog = document.getElementById('projectDialog');
+const projectFolder = document.getElementById('projectFolder');
+const projectMsg = document.getElementById('projectMsg');
+const projectStart = document.getElementById('projectStart');
+let selectedProject = null;
+let projectLookupTicket = 0;
+let projectPolling = false;
+let projectLaunching = false;
+let projectRowsKey = '';
+async function openProjectDialog() {
+  if (!projectDialog.open) projectDialog.showModal();
+  if (!projectFolder.value) projectFolder.value = document.getElementById('cwdInput').value || '';
+  try {
+    const data = await api('GET', '/api/projects/recent');
+    const buttons = (data.roots || []).map(root => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'secondary';
+      b.title = root;
+      b.textContent = root.split(/[\\\\/]/).filter(Boolean).at(-1) || root;
+      b.onclick = () => { projectFolder.value = root; loadProject(root); };
+      return b;
+    });
+    document.getElementById('projectKnown').replaceChildren(...buttons);
+    if (!selectedProject && data.roots?.length === 1) {
+      projectFolder.value = data.roots[0];
+      loadProject(data.roots[0]);
+    } else if (selectedProject) {
+      loadProject(selectedProject.cwd, true);
+    }
+  } catch (err) {
+    projectMsg.textContent = err.message;
+  }
+}
+function paintProject(data) {
+  selectedProject = data;
+  document.getElementById('projectView').hidden = false;
+  document.getElementById('projectName').textContent = data.project;
+  document.getElementById('projectStatus').textContent = data.status;
+  const verified = data.steps.filter(s => s.status === 'verified').length;
+  document.getElementById('projectSummary').textContent = verified + ' / ' + data.steps.length
+    + ' milestones verified · ' + data.model + ' · base ' + data.base.slice(0,7);
+  projectMsg.textContent = data.reason || '';
+  projectStart.hidden = data.status === 'completed';
+  const resumeChoice = document.getElementById('projectAutoResume');
+  resumeChoice.parentElement.hidden = data.status === 'completed' || data.status === 'blocked';
+  resumeChoice.disabled = data.active || data.recovery_pending;
+  if (resumeChoice.disabled) resumeChoice.checked = !!data.recovery_armed;
+  projectStart.disabled = projectLaunching || data.active || data.status === 'blocked';
+  projectStart.textContent = data.active ? 'Running…' : data.status === 'ready' ? 'Start project' : 'Continue project';
+  const key = data.cwd + JSON.stringify(data.steps);
+  if (key === projectRowsKey) return;
+  projectRowsKey = key;
+  document.getElementById('projectSteps').replaceChildren(...data.steps.map(step => {
+    const card = document.createElement('li');
+    card.className = 'project-step';
+    card.dataset.status = step.status;
+    const title = document.createElement('strong');
+    title.textContent = step.id.replaceAll('-', ' ');
+    const badge = document.createElement('span');
+    badge.className = 'project-chip pill';
+    badge.textContent = step.status;
+    const detail = document.createElement('p');
+    detail.textContent = step.task;
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = [step.stage, step.status === 'verified' ? step.tests + ' tests · ' + step.commit.slice(0,7) :
+      step.minimum_tests + ' tests required', step.reason].filter(Boolean).join(' · ');
+    const contract = document.createElement('p');
+    contract.className = 'hint';
+    contract.textContent = 'Write: ' + step.allowed_files.join(', ') + ' · Test: ' + step.command;
+    card.append(title, badge, detail, contract, note);
+    if (step.run_id) {
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'quiet';
+      open.textContent = 'Open run';
+      open.onclick = () => {
+        projectDialog.close();
+        const existing = recentRuns.find(r => r.run_id === step.run_id);
+        inspectRun(existing || {run_id:step.run_id, repo_dir:data.cwd, task:step.task,
+          stage:step.stage, status:step.status === 'verified' ? 'completed' : step.status});
+      };
+      card.append(open);
+    }
+    return card;
+  }));
+}
+async function loadProject(cwd, quiet = false) {
+  const ticket = ++projectLookupTicket;
+  if (!quiet) {
+    selectedProject = null;
+    document.getElementById('projectAutoResume').checked = false;
+    document.getElementById('projectView').hidden = true;
+    projectMsg.textContent = 'Reading milestones.json…';
+  }
+  try {
+    const result = await api('GET', '/api/projects/detail?cwd=' + encodeURIComponent(cwd));
+    if (ticket === projectLookupTicket) paintProject(result);
+  } catch (err) {
+    if (ticket === projectLookupTicket && !quiet) projectMsg.textContent = err.message;
+  }
+}
+document.getElementById('projectLookup').addEventListener('submit', event => {
+  event.preventDefault();
+  loadProject(projectFolder.value.trim());
+});
+projectStart.addEventListener('click', async () => {
+  const project = selectedProject;
+  if (!project || projectLaunching) return;
+  projectLaunching = true;
+  ++projectLookupTicket;
+  projectStart.disabled = true;
+  try {
+    const result = await api('POST', '/api/projects/start', {
+      cwd:project.cwd, manifest_sha256:project.manifest_sha256,
+      auto_resume:!project.recovery_pending && document.getElementById('projectAutoResume').checked
+    });
+    if (selectedProject?.cwd === project.cwd) paintProject(result);
+  } catch (err) {
+    projectMsg.textContent = err.message;
+  } finally {
+    projectLaunching = false;
+    if (selectedProject) projectStart.disabled = selectedProject.active || selectedProject.status === 'blocked';
+  }
+});
+setInterval(async () => {
+  if (!projectDialog.open || document.hidden || !selectedProject || projectLaunching || projectPolling) return;
+  projectPolling = true;
+  try { await loadProject(selectedProject.cwd, true); }
+  finally { projectPolling = false; }
+}, 3000);
 
 const toolsDialog = document.getElementById('toolsDialog');
 const toolsEntries = document.getElementById('toolsEntries');
@@ -1050,6 +1243,10 @@ function updateComposerHints() {
   for (const [role, id] of Object.entries(localRoles)) {
     const option = document.getElementById(id).selectedOptions[0];
     const chip = document.getElementById(role + 'Chip');
+    if (role === 'tester') {
+      chip.title = 'New runs execute the configured tests directly; this model setting is for legacy runs.';
+      continue;
+    }
     chip.querySelector('.model-value').textContent =
       option ? option.textContent.replace(/^Default: /, '') : 'Default';
     const backup = document.getElementById(id + 'Backup').selectedOptions[0];
@@ -1915,6 +2112,76 @@ function refreshElapsedTimes() {
     node.textContent = sec >= 60 ? Math.floor(sec/60) + 'm ' + sec%60 + 's' : sec + 's';
   }
 }
+const contextModelStage = /^(plan|review|post_codex_review|codex_escalate|code_attempt_\\d+|test_attempt_\\d+|triage_\\d+)$/;
+const tokenNumber = new Intl.NumberFormat();
+function contextStepKey(stage, start, index) {
+  return [stage || '', start || '', index].join('|');
+}
+function paintStepContext(target, step, runnerOwned) {
+  const sample = step.context;
+  const tokens = sample?.prompt_tokens;
+  const slot = sample?.slot_tokens;
+  const budget = sample?.budget_tokens;
+  const measured = Number.isInteger(tokens) && tokens >= 0;
+  const hasSlot = Number.isInteger(slot) && slot > 0;
+  const hasBudget = Number.isInteger(budget) && budget >= 0;
+  const denominator = hasSlot ? slot : (hasBudget ? budget : null);
+  const over = measured && (sample.fits === false || (hasBudget && tokens > budget));
+  const label = target.querySelector('small');
+  const progress = target.querySelector('progress');
+  let title = '';
+  if (measured) {
+    const estimated = sample.source === 'estimate';
+    const percent = denominator > 0 ? tokens * 100 / denominator : null;
+    const pct = percent === null ? null : (percent > 0 && percent < 0.05 ? '<0.1%' : percent.toFixed(1) + '%');
+    label.textContent = 'Context: ' + (estimated ? '≈ ' : '') +
+      (pct ? pct + (hasSlot ? ' of model window' : ' of input budget') + ' · ' : '') +
+      tokenNumber.format(tokens) + (denominator !== null ? ' / ' + tokenNumber.format(denominator) : '') +
+      ' tokens' + (over ? ' · over input budget' : '');
+    title = (estimated ? 'Estimated input size, not measured model tokens. ' : 'Prompt tokens for the latest request. ') +
+      (hasSlot && hasBudget ? 'Input budget: ' + tokenNumber.format(budget) + ' tokens. ' : '') +
+      'Output tokens are not included.' +
+      (sample.sampled_at ? ' Sampled at ' + new Date(sample.sampled_at).toLocaleTimeString() + '.' : '');
+    progress.hidden = !pct;
+    if (pct) {
+      progress.max = denominator;
+      progress.value = Math.min(tokens, denominator);
+      progress.setAttribute('aria-label', label.textContent);
+    }
+  } else {
+    label.textContent = /^test_attempt_/.test(step.stage || '') &&
+      (step.model === 'Runner' || (runnerOwned && !step.model))
+      ? 'Context: not used (test runner)' : (step.ended_at ? 'Context: not recorded' : 'Context: no reading yet');
+    progress.hidden = true;
+  }
+  target.title = title;
+  target.toggleAttribute('data-over', Boolean(over));
+}
+let contextPollBusy = false;
+async function refreshRunContext() {
+  const run = activeRun;
+  if (!run || runPanel.hidden || timelineView.hidden || document.hidden || contextPollBusy) return;
+  contextPollBusy = true;
+  const ticket = detailRequest;
+  try {
+    const result = await api('GET', '/api/runs/' + encodeURIComponent(run.run_id)
+        + '?cwd=' + encodeURIComponent(run.repo_dir) + '&view=context');
+    if (ticket !== detailRequest || runPanel.hidden || timelineView.hidden) return;
+    const steps = result.timeline || [];
+    const cards = new Map(Array.from(document.querySelectorAll('#runTimeline [data-context-key]'))
+      .map(node => [node.dataset.contextKey, node]));
+    for (const [index, step] of steps.entries()) {
+      if (!step) continue;
+      const target = cards.get(contextStepKey(step.stage, step.started_at, index));
+      if (target) paintStepContext(target, terminalStatuses.has(run.status)
+        ? {...step, ended_at: true} : step, result.runner_owned);
+    }
+  } catch (_) {
+    // Preserve the last reading if the local runner is temporarily unavailable.
+  } finally {
+    contextPollBusy = false;
+  }
+}
 function renderRunTimeline(run, data = {}) {
   const list = document.getElementById('runTimeline');
   const state = data.state || {};
@@ -1957,6 +2224,14 @@ function renderRunTimeline(run, data = {}) {
       const reason = document.createElement('small');
       reason.textContent = step.fallback_reason;
       node.appendChild(reason);
+    }
+    if (contextModelStage.test(step.stage || '')) {
+      const context = document.createElement('div');
+      context.className = 'step-context';
+      context.dataset.contextKey = contextStepKey(step.stage, step.started_at, index);
+      context.append(document.createElement('small'), document.createElement('progress'));
+      paintStepContext(context, interrupted ? {...step, ended_at: true} : step, state.attempt_evidence_required);
+      node.appendChild(context);
     }
     list.appendChild(node);
   }
@@ -2219,7 +2494,9 @@ async function inspectRun(run, reveal = true, qa = null) {
   document.getElementById('detailSummary').textContent = [run.status, run.stage, run.branch, run.error].filter(Boolean).join(' / ');
   const out = document.getElementById('detailOut');
   msg.textContent = '';
-  const canResume = ['paused', 'stopped'].includes(run.status);
+  const needsScope = run.stage === 'need_scope_expansion';
+  const canResume = ['paused', 'stopped'].includes(run.status) && !needsScope;
+  resume.textContent = 'Resume run';
   resume.hidden = !canResume;
   resume.onclick = canResume ? () => resumeRun(run) : null;
   if (reveal) {
@@ -2236,6 +2513,18 @@ async function inspectRun(run, reveal = true, qa = null) {
     const res = await api('GET', '/api/runs/' + encodeURIComponent(run.run_id) + '?cwd=' + encodeURIComponent(run.repo_dir));
     if (ticket !== detailRequest) return;
     if (run.stage === 'publish' && res.state?.publish_state?.review_required) resume.hidden = true;
+    if (needsScope && res.state?.status === 'paused') {
+      const request = res.state.scope_request;
+      const paths = request?.paths;
+      if (Array.isArray(paths) && paths.length) {
+        msg.textContent = 'Scope request: ' + paths.join(', ') + (request.reason ? ' | ' + request.reason : '');
+        resume.textContent = 'Approve these files & resume';
+        resume.hidden = false;
+        resume.onclick = () => {
+          if (window.confirm('Approve only these files for this run?\\n' + paths.join('\\n'))) resumeRun(run, paths);
+        };
+      }
+    }
     renderRunTimeline(run, res);
     renderQaReports(res);
     if (pendingQaTarget?.run === run.run_id && !runPanel.hidden) {
@@ -2259,14 +2548,14 @@ async function inspectRun(run, reveal = true, qa = null) {
       : 'Could not read run artifacts: ' + e.message;
   }
 }
-async function resumeRun(run) {
+async function resumeRun(run, approvedScope = null) {
   const msg = document.getElementById('detailMessage');
   const button = document.getElementById('resumeButton');
   if (button.disabled) return;
   resumeBusy = true;
   updateLaunchControls();
   try {
-    const res = await api('POST', '/api/runs/' + encodeURIComponent(run.run_id) + '/resume', { cwd: run.repo_dir });
+    const res = await api('POST', '/api/runs/' + encodeURIComponent(run.run_id) + '/resume', { cwd: run.repo_dir, ...(approvedScope ? {approve_scope: approvedScope} : {}) });
     if (activeRun?.run_id === run.run_id) {
       msg.textContent = 'Resumed ' + run.run_id + ' (PID ' + res.pid + ')';
       button.hidden = true;
@@ -2291,6 +2580,7 @@ document.getElementById('cwdInput').addEventListener('input', updateComposerHint
 updateComposerHints();
 pollStatus();
 setInterval(pollStatus, 3000);
+setInterval(refreshRunContext, 10000);
 loadQwenModels();
 </script>
 </body>
@@ -2323,6 +2613,10 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         self.launch_lock = threading.Lock()
         self.policy_lock = threading.Lock()
         self.active_proc: subprocess.Popen[Any] | None = None
+        self.active_project: tuple[str, str] | None = None
+        self.project_recovery_file = recent_runs_path.parent.resolve() / ".qwen-team" / "dashboard-project-recovery.json"
+        self.project_dashboard_instance = secrets.token_hex(16)
+        self._recovery_worker: threading.Thread | None = None
         self.jobs = qwen_job_queue.JobQueue(recent_runs_path.with_suffix(".queue.sqlite3"))
         self._queue_shutdown = threading.Event()
         self._queue_worker: threading.Thread | None = None
@@ -2334,6 +2628,106 @@ class QwenTeamUIServer(ThreadingHTTPServer):
         super().server_close()
         if self._queue_worker is not None:
             self._queue_worker.join(timeout=2)
+        if self._recovery_worker is not None:
+            self._recovery_worker.join(timeout=2)
+
+    def read_project_recovery(self) -> dict:
+        return qwen_project_dashboard._optional(self.project_recovery_file)
+
+    def save_project_recovery(self, entry: dict) -> None:
+        if self.project_recovery_file.resolve() != self.project_recovery_file:
+            raise ValueError("Recovery file must not be redirected.")
+        qwen_team.atomic_write_json(self.project_recovery_file, entry)
+
+    def disarm_project_recovery(self, reason: str) -> None:
+        entry = self.read_project_recovery()
+        if entry.get("armed") is True:
+            self.save_project_recovery({**entry, "armed": False, "reason": reason})
+
+    def spawn_project(self, data: dict, manifest: Path):
+        cmd = [qwen_team.resolve_python_exe(), "-B", str(Path(__file__).with_name("qwen_milestones.py")),
+               str(manifest), "--expect-sha", data["manifest_sha256"]]
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, env=_pipeline_environment(),
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.active_proc = proc
+        self.active_project = (data["cwd"], data["project"])
+
+    def start_project_recovery(self) -> None:
+        if self.bound_host not in {"127.0.0.1", "localhost", "::1"} or self._recovery_worker is not None:
+            return
+        self._recovery_worker = threading.Thread(target=self._poll_project_recovery,
+                                                name="qwen-project-recovery", daemon=True)
+        self._recovery_worker.start()
+
+    def _poll_project_recovery(self) -> None:
+        while not self._queue_shutdown.wait(5):
+            try:
+                self.try_project_recovery()
+            except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+                print(f"Project recovery waiting: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+    def try_project_recovery(self) -> bool:
+        with self.launch_lock:
+            entry = self.read_project_recovery()
+            if not self._project_recovery_ready_to_check(entry):
+                return False
+        # Infrastructure checks can take seconds; never hold the STOP/UI lock for them.
+        if not qwen_agent.is_llama_swap_running(self.base_url):
+            return False
+        if not qwen_agent.check_docker_sandbox({"runner": "docker", "docker_image":
+                                                qwen_project_dashboard.qwen_milestones.IMAGE}).get("ok"):
+            return False
+        with self.launch_lock:
+            if self._queue_shutdown.is_set() or entry != self.read_project_recovery():
+                return False
+            if not self._project_recovery_ready_to_check(entry):
+                return False
+            try:
+                data, manifest = qwen_project_dashboard.read_project(entry.get("cwd"))
+            except (OSError, ValueError, TypeError):
+                self.disarm_project_recovery("Project or manifest is no longer available as reviewed.")
+                return False
+            if (data["manifest_sha256"] != entry.get("manifest_sha256") or data["project"] != entry.get("project")
+                    or data["status"] in {"completed", "blocked"}):
+                self.disarm_project_recovery("Project completed, blocked, or manifest changed.")
+                return False
+            if data["current"]:
+                step = next((step for step in data["steps"] if step["id"] == data["current"]), None)
+                if step is None or step["status"] in {"stopped", "failed", "held", "unverified"}:
+                    self.disarm_project_recovery("The interrupted milestone needs manual review.")
+                    return False
+                if step["status"] == "paused":
+                    self.disarm_project_recovery("The paused milestone needs manual review.")
+                    return False
+            if not qwen_project_dashboard.project_worker_idle(manifest.parent, data["project"]):
+                return False
+            # One automatic attempt per explicit opt-in. Persist before spawning.
+            self.disarm_project_recovery("Automatic recovery used. Select Continue project if needed.")
+            try:
+                self.spawn_project(data, manifest)
+            except OSError:
+                self.save_project_recovery({**entry, "armed": False, "reason": "Could not start recovery. Continue manually."})
+                return False
+            return True
+
+    def _project_recovery_ready_to_check(self, entry: dict) -> bool:
+        if entry.get("armed") is not True:
+            return False
+        if self.stop_latch_path.exists():
+            self.disarm_project_recovery("Emergency STOP cancelled automatic project recovery.")
+            return False
+        if entry.get("owner") == self.project_dashboard_instance:
+            return False
+        if self.active_proc is not None and self.active_proc.poll() is None:
+            return False
+        if qwen_agent.inspect_gpu_lock(self.lock_path).get("locked"):
+            return False
+        # The GPU queue starts paused. If it has already been opened and resumed, honor it.
+        if not self.jobs.initialized:
+            return True
+        queue = self.jobs.snapshot()
+        return not (not queue["paused"] and queue["jobs"])
 
     def ensure_job_queue_locked(self) -> None:
         if self.jobs.initialized:
@@ -2625,6 +3019,19 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
         lock_info = qwen_agent.inspect_gpu_lock(self.server.lock_path)
         return bool(lock_info.get("locked"))
 
+    def _local_project_request(self) -> bool:
+        local = {"127.0.0.1", "localhost", "::1"}
+        if (self.client_address[0] not in local or self.server.bound_host not in local
+                or not self._has_valid_token()):
+            self._send_json(403, {"error": "Projects require the authenticated local dashboard."})
+            return False
+        return True
+
+    def _project_active(self, data: dict) -> bool:
+        proc = self.server.active_proc
+        return (self.server.active_project == (data["cwd"], data["project"])
+                and proc is not None and proc.poll() is None)
+
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_host_header():
             return
@@ -2636,6 +3043,50 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 if qwen_agent.is_unc_path(v):
                     self._send_json(400, {"error": f"UNC path blocked in query param '{k}'"})
                     return
+
+        if parsed.path in ("/api/projects/recent", "/api/projects/detail"):
+            if not self._local_project_request():
+                return
+            if parsed.path.endswith("/recent"):
+                roots = qwen_project_dashboard.recent_project_roots(self.server.recent_runs_path)
+                try:
+                    root = self.server.read_project_recovery().get("cwd")
+                    if isinstance(root, str) and root not in roots:
+                        roots.insert(0, root)
+                except (OSError, ValueError):
+                    pass
+                self._send_json(200, {"roots": roots[:12]})
+                return
+            try:
+                data, _ = qwen_project_dashboard.read_project((qs.get("cwd") or [""])[0].strip())
+            except FileNotFoundError:
+                self._send_json(404, {"error": "No milestones.json in that repository."})
+                return
+            except (OSError, ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            data["active"] = self._project_active(data)
+            if not data["active"] and data["status"] == "running":
+                # A persisted "running" row is not proof a worker survived the restart.
+                if qwen_project_dashboard.project_worker_idle(Path(data["cwd"]), data["project"]):
+                    data["status"] = "interrupted"
+                    data["reason"] = "Local project worker exited before reaching the next verified checkpoint."
+                else:
+                    data["active"] = True
+            try:
+                recovery = self.server.read_project_recovery()
+                if (recovery.get("cwd"), recovery.get("manifest_sha256")) == (data["cwd"], data["manifest_sha256"]):
+                    data["recovery_armed"] = recovery.get("armed") is True and data["status"] not in {"completed", "blocked"}
+                    data["recovery_pending"] = data["recovery_armed"] and recovery.get("owner") != self.server.project_dashboard_instance
+                    if data["recovery_pending"] and not data["active"]:
+                        data["reason"] = "Recovery waiting for local Qwen, Docker and an idle GPU. Continue manually to override."
+                        data["status"] = "waiting"
+                    elif not data["reason"] and not data["active"] and data["status"] not in {"completed", "blocked"}:
+                        data["reason"] = recovery.get("reason", "")
+            except (OSError, ValueError):
+                pass
+            self._send_json(200, data)
+            return
 
         if parsed.path == "/":
             model_opts = "\n          ".join(
@@ -2774,6 +3225,16 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             if not run_dir.exists():
                 self._send_json(404, {"error": f"Run not found: {run_id}"})
                 return
+            if qs.get("view") == ["context"]:
+                state = _read_run_object(run_dir / "state.json") or {}
+                rows = state.get("timeline")
+                timeline = [
+                    {key: row[key] for key in ("stage", "started_at", "ended_at", "model", "context") if key in row}
+                    if isinstance(row, dict) else None
+                    for row in (rows[-80:] if isinstance(rows, list) else [])
+                ]
+                self._send_json(200, {"timeline": timeline, "runner_owned": state.get("attempt_evidence_required") is True})
+                return
             detail: dict[str, Any] = {"run_id": run_id, "run_dir": str(run_dir)}
             for name in ("state", "plan", "review", "codex_result"):
                 data = _read_run_object(run_dir / f"{name}.json")
@@ -2883,6 +3344,10 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                         # STOP must still latch if the queue database is unavailable.
                         pass
                 qwen_team.atomic_write_text(self.server.stop_latch_path, f"STOP set via UI at {qwen_team._utc_now()}\n")
+                try:
+                    self.server.disarm_project_recovery("Emergency STOP cancelled automatic project recovery.")
+                except (OSError, ValueError):
+                    pass  # The latch still blocks all recovery and cannot be cleared until disarmed.
             self._send_json(200, {"stop_latch": True})
             return
 
@@ -2950,6 +3415,75 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                     self._send_json(500, {"error": "Could not validate or save llama-swap config"})
                     return
             self._send_json(200, result)
+            return
+
+        if parsed.path == "/api/projects/start":
+            if not self._local_project_request():
+                return
+            with self.server.launch_lock:
+                try:
+                    data, manifest = qwen_project_dashboard.read_project(str(body.get("cwd") or "").strip())
+                except FileNotFoundError:
+                    self._send_json(404, {"error": "No milestones.json in that repository."})
+                    return
+                except (OSError, ValueError, TypeError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if data["manifest_sha256"] != body.get("manifest_sha256"):
+                    self._send_json(409, {"error": "The manifest changed. Open the project again before starting."})
+                    return
+                if self._reject_blocked_launch():
+                    return
+                if data["status"] in {"completed", "blocked"}:
+                    self._send_json(409, {"error": "This project is not waiting for work."})
+                    return
+                if self.server.jobs.initialized:
+                    try:
+                        jobs = self.server.jobs.snapshot()
+                    except sqlite3.Error:
+                        self._send_json(503, {"error": "GPU queue is unavailable."})
+                        return
+                    if not jobs["paused"] and jobs["jobs"]:
+                        self._send_json(409, {"error": "The GPU queue already has work. Wait or pause the queue first."})
+                        return
+                auto = body.get("auto_resume", False)
+                if type(auto) is not bool:
+                    self._send_json(400, {"error": "auto_resume must be a boolean."})
+                    return
+                if not qwen_project_dashboard.project_worker_idle(manifest.parent, data["project"]):
+                    self._send_json(409, {"error": "This project already has an active worker."})
+                    return
+                try:
+                    old = self.server.read_project_recovery()
+                    same = (old.get("cwd"), old.get("project")) == (data["cwd"], data["project"])
+                    if auto:
+                        if old.get("armed") is True and not same:
+                            try:
+                                prior, _ = qwen_project_dashboard.read_project(old.get("cwd"))
+                            except (OSError, ValueError, TypeError):
+                                prior = {}
+                            if ((prior and prior["status"] not in {"completed", "blocked"})
+                                    or (not prior and old.get("owner") == self.server.project_dashboard_instance)):
+                                self._send_json(409, {"error": "Another project has automatic recovery enabled."})
+                                return
+                        self.server.save_project_recovery({
+                            "cwd": data["cwd"], "project": data["project"], "manifest_sha256": data["manifest_sha256"],
+                            "owner": self.server.project_dashboard_instance, "armed": True,
+                        })
+                    elif same:
+                        self.server.disarm_project_recovery("Automatic recovery disabled by manual start.")
+                    try:
+                        self.server.spawn_project(data, manifest)
+                    except OSError:
+                        if auto:
+                            self.server.disarm_project_recovery("Could not start the local project worker.")
+                        raise
+                except (OSError, ValueError):
+                    self._send_json(500, {"error": "Could not save recovery preferences or start the local project worker."})
+                    return
+                data["active"] = True
+                data["recovery_armed"] = auto
+                self._send_json(202, data)
             return
 
         if parsed.path == "/api/doctor":
@@ -3120,12 +3654,39 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
             if not cwd:
                 self._send_json(400, {"error": "run_id and cwd are required"})
                 return
+            approved = body.get("approve_scope")
+            if approved is not None and (not isinstance(approved, list) or not 1 <= len(approved) <= 8
+                  or any(not isinstance(name, str) or not name or len(name) > 240 for name in approved)):
+                self._send_json(400, {"error": "Approval requires 1–8 exact path strings."})
+                return
+            state = _read_run_object(Path(cwd).resolve() / ".qwen-team" / "runs" / run_id / "state.json") or {}
+            pending = (state.get("scope_request") or {}).get("paths")
+            if state.get("stage") == "need_scope_expansion":
+                if not approved or sorted(approved) != sorted(pending or []):
+                    self._send_json(409, {"error": "Approve the exact pending file paths before resuming."})
+                    return
+            elif approved is not None:
+                self._send_json(409, {"error": "No exact scope request is pending for this run."})
+                return
             with self.server.launch_lock:
                 if self._reject_blocked_launch():
                     return
+                if approved:
+                    try:
+                        scope = state["scope_request"]
+                        ws = Path(state["workspace_dir"]).resolve()
+                        current = qwen_team.qwen_attempt_evidence.fingerprint_attempt(ws, base=state["base_sha"])
+                        if current != scope.get("diff_hash"):
+                            raise ValueError("Worktree changed since the request. No files were approved.")
+                    except (KeyError, OSError, ValueError) as exc:
+                        self._send_json(409, {"error": str(exc)})
+                        return
                 py = qwen_team.resolve_python_exe()
                 cmd = [py, str(Path(__file__).resolve().parent / "qwen_team.py"), "resume", "--run-id", run_id, "--cwd", cwd]
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=_pipeline_environment())
+                if approved:
+                    cmd.extend(f"--approve-scope={name}" for name in approved)
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        stdin=subprocess.DEVNULL, env=_pipeline_environment())
                 self.server.active_proc = proc
                 self._send_json(202, {"run_id": run_id, "pid": proc.pid, "status": "resumed"})
             return
@@ -3167,8 +3728,9 @@ class QwenTeamUIHandler(BaseHTTPRequestHandler):
                 with self.server.launch_lock:
                     if self.server.jobs.initialized:
                         self.server.jobs.pause()
+                    self.server.disarm_project_recovery("Emergency STOP cancelled automatic project recovery.")
                     self.server.stop_latch_path.unlink(missing_ok=True)
-            except (OSError, sqlite3.Error) as exc:
+            except (OSError, ValueError, sqlite3.Error) as exc:
                 self._send_json(500, {"error": f"Could not clear Emergency STOP: {exc}"})
                 return
             self._send_json(200, {"stop_latch": False})
@@ -3219,6 +3781,7 @@ def main() -> None:
     print(f"UI Token: {srv.ui_token}")
     if args.open_browser:
         webbrowser.open(url)
+    srv.start_project_recovery()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

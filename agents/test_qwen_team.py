@@ -129,6 +129,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             return real_run_tree(cmd, **kwargs)
 
         with (
+            mock.patch.object(qwen_team, "_deterministic_validation", return_value={"passed": True, "exit_code": 0, "output": "Ran 1 test in 0.01s\n\nOK"}),
             mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
             mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
             mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
@@ -151,7 +152,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
         self.assertEqual(res["status"], "completed")
         self.assertEqual(res["pr_url"], "https://github.com/org/repo/pull/42")
         self.assertTrue(read_only_calls[0])  # Planner exploration is read-only
-        self.assertTrue(read_only_calls[-1])  # Reviewer exploration is read-only
+        self.assertEqual(read_only_calls, [True, False])  # Planner and Coder only; Reviewer sees pinned evidence
         timeline = json.loads((repo / ".qwen-team" / "runs" / "happy01" / "state.json").read_text(encoding="utf-8"))["timeline"]
         self.assertEqual([step["stage"] for step in timeline], ["init", "plan", "code_attempt_1", "test_attempt_1", "review", "publish"])
         self.assertEqual(timeline[2]["model"], "Qwen3.8-Flash-Next")
@@ -171,32 +172,19 @@ class TestQwenTeamPipeline(unittest.TestCase):
         )
         review_json = json.dumps({"decision": "APPROVE", "summary": "OK", "issues": [], "pr_title": "fix", "pr_body": "ok"})
         ask_responses = iter([{"content": plan_json}, {"content": review_json}])
-        test_calls = {"n": 0}
+        code_calls = {"n": 0}
 
         def fake_coding_task(**kwargs: Any) -> dict[str, Any]:
             ws = Path(kwargs["workspace_dir"])
             prof = kwargs.get("model_profile")
             if prof == "qwen3.8-flash-next":
-                (ws / "src" / "app.py").write_text(f"# attempt {test_calls['n']}\ndef add(a, b): return a + b\n", encoding="utf-8")
+                code_calls["n"] += 1
+                (ws / "src" / "app.py").write_text(f"# attempt {code_calls['n']}\ndef add(a, b): return a + b\n", encoding="utf-8")
                 return {"model": "Qwen3.8-Flash-Next", "summary": "edited", "files_changed": ["src/app.py"], "hit_max_iterations": False}
-            if prof == "qwen3.8-27b":
-                test_calls["n"] += 1
-                if test_calls["n"] == 1:
-                    return {
-                        "model": "Qwen3.8-27B",
-                        "summary": "fail",
-                        "files_changed": [],
-                        "validation": {"passed": False, "exit_code": 1, "output": "AssertionError: first failure"},
-                    }
-                return {
-                    "model": "Qwen3.8-27B",
-                    "summary": "pass",
-                    "files_changed": [],
-                    "validation": {"passed": True, "exit_code": 0, "output": "1 passed"},
-                }
             return {"model": "Qwen4-35B-A3B", "summary": "inspected", "files_changed": []}
 
         with (
+            mock.patch.object(qwen_team, "_deterministic_validation", side_effect=[{"passed": False, "exit_code": 1, "output": "AssertionError: wrong sum"}, {"passed": True, "exit_code": 0, "output": "Ran 1 test in 0.01s\n\nOK"}]),
             mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
             mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
             mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
@@ -214,7 +202,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             )
 
         self.assertEqual(res["status"], "completed")
-        self.assertEqual(test_calls["n"], 2)
+        self.assertEqual(code_calls["n"], 2)
 
     def test_replan_resets_worktree_and_cleans_unallowed_file(self) -> None:
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
@@ -275,6 +263,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             return {"model": "Qwen4-35B-A3B", "summary": "read", "files_changed": []}
 
         with (
+            mock.patch.object(qwen_team, "_deterministic_validation", side_effect=[{"passed": False, "exit_code": 1, "output": "AssertionError: missing helper"}, {"passed": False, "exit_code": 1, "output": "ValueError: incompatible design"}, {"passed": True, "exit_code": 0, "output": "1 passed in 0.02s"}]),
             mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
             mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
             mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
@@ -416,7 +405,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
         self.assertEqual(res["status"], "held")
         self.assertEqual(coder_calls["n"], 2)  # Initial + 1 revision pass, then HOLD
 
-    def test_tester_27b_fallback_to_qwen4(self) -> None:
+    def test_runner_qa_does_not_load_a_fallback_tester(self) -> None:
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
         plan1 = {"summary": "P", "subtasks": ["S"], "allowed_files": ["src/app.py"], "validation_command": "pytest", "estimated_context_tokens": 1000}
         approve = {"decision": "APPROVE", "summary": "OK", "issues": [], "pr_title": "ok", "pr_body": "ok"}
@@ -438,6 +427,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
             return prof != "qwen3.8-27b"
 
         with (
+            mock.patch.object(qwen_team, "_deterministic_validation", return_value={"passed": True, "exit_code": 0, "output": "1 passed in 0.01s"}),
             mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
             mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
             mock.patch.object(qwen_agent, "is_profile_installed", side_effect=fake_installed),
@@ -455,9 +445,10 @@ class TestQwenTeamPipeline(unittest.TestCase):
             )
 
         self.assertEqual(res["status"], "completed")
-        self.assertEqual(tester_models, ["Qwen4-35B-A3B"])
+        self.assertEqual(tester_models, [])
         state = json.loads((repo / ".qwen-team" / "runs" / "fb27b01" / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(state.get("tester_fallback"), "qwen4")
+        self.assertNotIn("tester_fallback", state)
+        self.assertEqual(state.get("verified_test_count"), 1)
 
     def test_stop_latch_halts_pipeline(self) -> None:
         repo, _ = _init_temp_git_repo(self.tmp, with_origin=False)
@@ -663,6 +654,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
         review_json = json.dumps({"decision": "APPROVE", "summary": "OK", "issues": [], "pr_title": "ok", "pr_body": "ok"})
         ask_iter = iter([{"content": plan_json}, {"content": review_json}])
         with (
+            mock.patch.object(qwen_team, "_deterministic_validation", return_value={"passed": True, "exit_code": 0, "output": "1 passed in 0.01s"}),
             mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
             mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
             mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
@@ -738,7 +730,7 @@ class TestQwenTeamPipeline(unittest.TestCase):
 
         def fake_coding_task(**kwargs: Any) -> dict[str, Any]:
             if kwargs.get("allowed_file_globs"):
-                seen_val_cmds.append(kwargs.get("validation_command"))
+                self.assertIsNone(kwargs.get("validation_command"))
                 return {
                     "model": "Qwen3.8-27B",
                     "summary": "ran 0 tests",
@@ -748,7 +740,12 @@ class TestQwenTeamPipeline(unittest.TestCase):
                 }
             return {"model": "Qwen4-35B-A3B", "summary": "ok", "files_changed": [], "hit_max_iterations": False}
 
+        def fake_validation(_ctx, command, _sandbox):
+            seen_val_cmds.append(command)
+            return {"passed": False, "exit_code": 0, "output": "Ran 0 tests in 0.000s\n\nOK"}
+
         with (
+            mock.patch.object(qwen_team, "_deterministic_validation", side_effect=fake_validation),
             mock.patch.object(qwen_team, "RECENT_RUNS_PATH", self.recent_path),
             mock.patch.object(qwen_team, "_prewarm_profile", side_effect=lambda ctx, prof: qwen_agent.MODEL_PROFILES[prof]["alias"]),
             mock.patch.object(qwen_agent, "is_profile_installed", return_value=True),
@@ -1390,6 +1387,121 @@ class TestWebUISecurity(unittest.TestCase):
         self.assertEqual((passed["label"], passed["status"], passed["verified_count"]), ("QA attempt 10", "verified", 4))
         self.assertEqual((failed["status"], failed["verified_count"], failed["observed_count"]), ("failed", 0, 3))
         self.assertIn("Expected 42", failed["output"])
+
+    def test_project_preview_and_start_guard(self):
+        repo = self.tmp.resolve() / "isolated-project"
+        repo.mkdir()
+        (repo / ".git").mkdir()
+        spec = {"project": "isolated-pilot", "base": "a" * 40, "model": "qwen3.8-27b",
+                "steps": [{"id": "one", "task": "Fix simple addition",
+                           "allowed_files": ["demo.py"], "minimum_tests": 1,
+                           "validation_command": "python -m unittest -v"}]}
+        qwen_team.atomic_write_json(repo / "milestones.json", spec)
+        qwen_team.atomic_write_json(self.recent_path, [{"repo_dir": str(repo)}])
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        preview = f"{self.base}/api/projects/detail?cwd={urllib.parse.quote(str(repo))}"
+        self.assertEqual(_no_proxy_request(preview)[0], 403)
+        code, raw = _no_proxy_request(preview, headers=headers)
+        self.assertEqual(code, 200, raw)
+        view = json.loads(raw)
+        self.assertEqual(view["steps"][0]["status"], "pending")
+        self.assertEqual(view["steps"][0]["allowed_files"], ["demo.py"])
+        code, raw = _no_proxy_request(f"{self.base}/api/projects/recent", headers=headers)
+        self.assertEqual(json.loads(raw)["roots"], [str(repo)])
+        endpoint = f"{self.base}/api/projects/start"
+        def start(digest):
+            return _no_proxy_request(endpoint, method="POST", headers=headers,
+                body={"cwd": str(repo), "manifest_sha256": digest})
+        with mock.patch.object(qwen_team_ui.subprocess, "Popen") as popen:
+            popen.return_value.poll.return_value = None
+            self.assertEqual(start("wrong")[0], 409)
+            popen.assert_not_called()
+            self.stop_path.touch()
+            self.assertEqual(start(view["manifest_sha256"])[0], 423)
+            self.stop_path.unlink()
+            code, raw = start(view["manifest_sha256"])
+            self.assertEqual(code, 202, raw)
+            self.assertTrue(json.loads(raw)["active"])
+            self.assertEqual(start(view["manifest_sha256"])[0], 409)
+            popen.assert_called_once()
+            args = popen.call_args.args[0]
+            self.assertTrue(args[2].endswith("qwen_milestones.py"))
+            self.assertEqual(args[-2:], ["--expect-sha", view["manifest_sha256"]])
+
+
+    def test_project_recovery_after_dashboard_restart_is_opt_in_and_one_shot(self):
+        repo = self.tmp.resolve() / "resume-project"
+        (repo / ".git").mkdir(parents=True)
+        spec = {"project": "resume-pilot", "base": "b" * 40, "steps": [
+            {"id": "one", "task": "Local fixture", "allowed_files": ["demo.py"],
+             "minimum_tests": 1, "validation_command": "python -m unittest -v"}]}
+        manifest = repo / "milestones.json"
+        qwen_team.atomic_write_json(manifest, spec)
+        data, _ = qwen_team_ui.qwen_project_dashboard.read_project(str(repo))
+        headers = {"Content-Type": "application/json", "X-Qwen-Token": self.token, "Origin": self.base}
+        with mock.patch.object(qwen_team_ui.subprocess, "Popen") as popen:
+            popen.return_value.poll.return_value = None
+            code, raw = _no_proxy_request(f"{self.base}/api/projects/start", method="POST", headers=headers,
+                body={"cwd": str(repo), "manifest_sha256": data["manifest_sha256"], "auto_resume": True})
+            self.assertEqual(code, 202, raw)
+            self.assertTrue(json.loads(raw)["recovery_armed"])
+        fresh = qwen_team_ui.create_server(port=0, recent_runs_path=self.recent_path, stop_latch_path=self.stop_path,
+                                         lock_path=self.tmp / "recovery-gpu.lock")
+        try:
+            entry = fresh.read_project_recovery()
+            self.assertTrue(entry["armed"])
+            self.assertNotEqual(entry["owner"], fresh.project_dashboard_instance)
+            with (mock.patch.object(qwen_team_ui.qwen_agent, "is_llama_swap_running", return_value=False) as local,
+                  mock.patch.object(qwen_team_ui.qwen_agent, "check_docker_sandbox", return_value={"ok": False}) as docker,
+                  mock.patch.object(fresh, "spawn_project") as spawn):
+                self.assertFalse(fresh.try_project_recovery())
+                local.return_value = True
+                self.assertFalse(fresh.try_project_recovery())
+                self.assertTrue(fresh.read_project_recovery()["armed"])
+                docker.return_value = {"ok": True}
+                with mock.patch.object(qwen_team_ui.qwen_project_dashboard, "project_worker_idle", return_value=False):
+                    self.assertFalse(fresh.try_project_recovery())
+                self.stop_path.touch()
+                self.assertFalse(fresh.try_project_recovery())
+                self.stop_path.unlink()
+                self.assertFalse(fresh.try_project_recovery())
+                self.assertFalse(fresh.read_project_recovery()["armed"])
+                fresh.save_project_recovery(entry)
+                spec["steps"][0]["task"] = "Changed after approval"
+                qwen_team.atomic_write_json(manifest, spec)
+                self.assertFalse(fresh.try_project_recovery())
+                self.assertFalse(fresh.read_project_recovery()["armed"])
+                spawn.assert_not_called()
+                spec["steps"][0]["task"] = "Local fixture"
+                qwen_team.atomic_write_json(manifest, spec)
+                fresh.save_project_recovery(entry)
+                self.assertTrue(fresh.try_project_recovery())
+                self.assertFalse(fresh.try_project_recovery())
+                spawn.assert_called_once()
+                self.assertFalse(fresh.read_project_recovery()["armed"])
+        finally:
+            fresh.server_close()
+
+    def test_context_poll_returns_latest_numeric_timeline_without_other_artifacts(self):
+        rid = "context-sample"
+        run_dir = self.tmp / ".qwen-team" / "runs" / rid
+        run_dir.mkdir(parents=True)
+        url = f"{self.base}/api/runs/{rid}?cwd={urllib.parse.quote(str(self.tmp))}&view=context"
+        self.assertEqual(_no_proxy_request(url)[0], 403)
+        for used in (5000, 8300):
+            qwen_team.atomic_write_json(run_dir / "state.json", {
+                "attempt_evidence_required": True, "task": "private-task-not-needed",
+                "timeline": [{"stage": "code_attempt_1", "started_at": "2026-12-18T08:20:00Z",
+                              "context": {"prompt_tokens": used, "slot_tokens": 65536},
+                              "fallback_reason": "other-metadata-not-needed"}],
+            })
+            code, payload = _no_proxy_request(url, headers={"X-Qwen-Token": self.token})
+            data = json.loads(payload)
+            self.assertEqual(code, 200)
+            self.assertEqual(set(data), {"timeline", "runner_owned"})
+            self.assertTrue(data["runner_owned"])
+            self.assertEqual(data["timeline"][0]["context"]["prompt_tokens"], used)
+            self.assertNotIn("fallback_reason", data["timeline"][0])
 
     def test_run_search_matches_qa_failures_and_files_without_loading_other_repos(self) -> None:
         rid = "lookup-fixture"

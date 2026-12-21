@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="th"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Qwen · Computer Use</title>
+<style>
+:root{color-scheme:light;--text:#182431;--ink:#fff;--line:#cbd5df;--muted:#49596a;--accent:#5059a8;--glass:#fff}
+*{box-sizing:border-box}body{margin:0;background:var(--ink);color:var(--text);font:15px/1.5 "Segoe UI",Tahoma,sans-serif;overflow:hidden}button,input,textarea{font:inherit;color:inherit}button,input{border:1px solid var(--line);border-radius:12px}button{display:inline-flex;align-items:center;justify-content:center;gap:8px;background:#fff;padding:0 13px;height:40px;cursor:pointer;white-space:nowrap}button:hover{background:#e9eef3}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+[hidden]{display:none!important}.row,header,.brand{display:flex;align-items:center;gap:10px}.between,header{justify-content:space-between}.primary{background:var(--accent);color:#fff;font-weight:650;border:0}.primary:hover{background:#384384}.icon{width:40px;padding:0}.plain{border:0;background:none}small,.dim{color:var(--muted);font-size:13px}.brand{font-weight:650;font-size:18px;letter-spacing:-.4px}.brand svg{color:var(--accent);width:29px;height:29px}.brand span{font-weight:400;color:var(--muted);font-size:15px;letter-spacing:0}
+#gate{height:100dvh;display:grid;place-items:center;overflow:auto;padding:22px;background:#f6f8fa}
+#login{width:min(390px,100%);padding:32px;border:1px solid var(--line);border-radius:26px;background:white;box-shadow:0 12px 40px #1824310d}
+h1{font-size:25px;margin:28px 0 4px}#login p{color:#49596a;margin:0 0 24px}#login input,#login button{width:100%;height:48px;margin:7px 0 10px}#login input{padding:0 14px;background:#fff}#login small{display:block;margin-top:10px}
+#workspace{position:relative;height:100dvh;width:100%;isolation:isolate;background:#fff;overflow:hidden}
+header{position:absolute;inset:0 0 auto;height:66px;padding:0 20px;background:#fff;border-bottom:1px solid var(--line);z-index:3}
+#stage{position:absolute;inset:66px 0 0;display:grid;place-items:center;overflow:hidden}
+#picture{position:absolute;inset:0}#screen{width:100%;height:100%;object-fit:contain;display:block}
+#marker{position:absolute;width:28px;height:28px;border:3px solid #ff4a41;box-shadow:0 0 0 2px white,0 0 12px black;border-radius:50%;transform:translate(-50%,-50%)}
+#empty{color:var(--muted);text-align:center}#empty svg{display:block;width:46px;height:46px;margin:0 auto 14px}
+#live{font:600 12px/1.2 "Segoe UI",sans-serif;color:var(--muted);display:flex;align-items:center;gap:7px;letter-spacing:.4px}
+#live:before{content:'';background:currentColor;width:7px;height:7px;border-radius:50%}#live.on{color:var(--accent)}
+#stop{color:#b11e32;background:#fff2f3;border-color:#e28f99}
+.glass{background:var(--glass);border:1px solid #cbd5df;box-shadow:0 10px 34px #1725361f}
+#dock{z-index:2;padding:8px 13px 12px;overflow:auto}
+#grip{min-height:32px;gap:6px}
+#status{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;color:var(--accent)}
+#grip button{height:30px;width:32px}textarea{background:none;display:block;width:100%;resize:none;min-height:42px;max-height:135px;border:0;padding:8px;margin:3px 0 7px;font-size:17px;border-radius:10px}textarea::placeholder{color:#bac1cd}
+#start{border-radius:50%;width:39px;height:39px}#start svg{stroke-width:2.3;width:22px;height:22px}
+label.mode{cursor:pointer;display:flex;align-items:center;gap:8px;font-size:14px;padding:5px}
+#auto{appearance:none;margin:0;width:32px;height:19px;background:#687485;border:0;cursor:pointer}#auto:before{content:'';display:block;width:13px;height:13px;border-radius:50%;background:white;margin:3px}#auto:checked{background:var(--accent)}#auto:checked:before{transform:translateX(13px);background:#fff}
+#dock.mini{width:min(316px,calc(100% - 26px));padding:6px 10px}#dock.mini #composer{display:none}
+#review{background:#ffb74012;padding:10px;border-radius:14px;margin-top:6px}#reason{color:#ffd88d}#action{max-height:26dvh;overflow:auto}
+#drawer{position:absolute;z-index:4;top:75px;right:12px;bottom:14px;width:min(510px,calc(100% - 24px));border-radius:20px;overflow:auto;padding:18px}
+#drawer h2{font-size:17px;margin:0}#log{font-size:13px;color:#49596a}pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+#error{position:fixed;bottom:6px;left:50%;transform:translateX(-50%);z-index:6;color:white;background:#a51f32;border-radius:10px;padding:6px 14px}#error:empty{display:none}
+.wide header .brand,.wide .machine{display:none}
+@media(max-width:840px){.machine,.brand span,.optional{display:none}header{padding:0 10px}.row,header{gap:6px}header button{padding:0 9px}.brand{font-size:16px;gap:5px}#dock{bottom:10px}}
+@media(max-width:560px){header .brand,.model{display:none}header{justify-content:center}#live{font-size:11px}#stop{padding:0 6px;font-size:13px}#login{padding:22px}#dock{padding:6px 10px 9px}.icon{width:34px}.wide header{max-width:calc(100% - 20px)}}
+#manual{color:var(--accent);border-color:#9ca5d6}
+.controlling #manual{background:var(--accent);color:#fff;font-weight:600}
+.controlling #picture{touch-action:none;user-select:none;cursor:crosshair;box-shadow:inset 0 0 0 2px var(--accent)}
+#remoteKeys{position:fixed;opacity:0;pointer-events:none;left:0;bottom:0;width:1px;height:1px;min-height:0;margin:0;padding:0}
+.controlling #dock:not(.withTask),.controlling #prompt,.mini #handoffNote{display:none}
+#handoffNote{font-size:15px}
+@media(max-width:1000px){.machine,header .brand span,.optional{display:none}}
+@media(max-width:670px){header .brand{display:none}header{padding:0 5px;justify-content:center}.row,header{gap:4px}header button{font-size:13px;padding:0 7px}header .icon,#history{width:32px;padding:0}#manual{max-width:132px}header #live{font-size:11px;gap:4px}#workspace.wide header{padding:4px}}
+@media(max-width:470px){#live span{display:none}}
+@media(max-width:360px){header #live{font-size:0;gap:0;letter-spacing:0}}
+#dock{background:#fff;color:var(--text);transition:background-color .18s,color .18s}
+#dock.light{color-scheme:light;background:white;color:var(--text);border-color:#84919f}
+#dock.light #status{color:#5059a8}
+#dock.light #grip>svg,#dock.light textarea::placeholder{color:#646971}
+#dock.light .plain:hover{background:#0001}
+#dock.light #review{background:#fff4dc}
+#reason{white-space:pre-line}
+#dock:has(#review:not([hidden])) #prompt{display:none}
+#dock.light #reason{color:#754400}
+#dock.light .primary,#dock.light #auto:checked{background:#5059a8;color:#fff}
+#dock.light #auto:checked:before{background:white}
+#dock.light :focus-visible{outline-color:#5059a8}
+#settings{max-height:90dvh;overflow:auto;width:min(440px,calc(100% - 28px));color:inherit;border-radius:22px;padding:22px}
+#settings::backdrop{background:#17253666}
+#settings h2{margin:0;font-size:19px}
+#settings label{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:18px 0}
+#settings select{font:inherit;border:1px solid var(--line);border-radius:10px;padding:8px;background:#fff}
+#settings input{width:19px;height:19px;accent-color:var(--accent)}
+#settings small{display:block;margin-top:-8px}
+#settings hr{border:0;border-top:1px solid var(--line);margin:18px 0}
+@media(max-width:1100px){.optional{display:none}}
+@media(max-width:440px){header .icon{width:29px}#manual{padding:0 5px}header .row{gap:2px}}
+
+#settings #models label{display:block;margin:10px 0}
+#models select,#settings #repo{width:100%;height:42px;display:block;margin-top:6px}
+#settings #repo{background:#fff;padding:0 10px}
+#models summary{cursor:pointer;color:var(--accent);padding:6px 0}
+#models progress{width:100%;accent-color:var(--accent)}
+#settings #choices select.pick{border-color:var(--accent);background:#eef0ff}
+#choices option{background:#fff;color:var(--text)}
+#choices option.pick,#choices .pick{color:var(--accent)}
+#choices .warn{color:#8a4905}
+#gpuFit{font-size:13px}
+#models .dim{margin:6px 0;overflow-wrap:anywhere}
+#models button{margin-top:6px}
+#taskList .viewSession{width:auto;padding:0 8px;font-size:13px;font-weight:600;color:var(--accent);background:#eef0ff;border-color:#9ca5d6}
+#taskList .viewSession:hover{filter:brightness(.87)}
+
+#dock.mini #grip{gap:4px}
+#recents{border-block:1px solid var(--line);margin:14px 0;padding:10px 0 14px}
+#recents h3{font-size:15px;margin:0}
+#clearTasks,#taskList .icon{color:var(--muted);font-size:13px}
+#taskSearch{width:100%;background:#fff;padding:8px 12px;margin:6px 0}
+#taskList{max-height:32dvh;overflow:auto;display:grid;gap:5px}
+#taskList .row{gap:3px}
+#taskList .reuse{flex:1;min-width:0;height:auto;text-align:left;padding:9px 11px;font-size:14px}
+.reuse span{flex:1;white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.reuse strong{color:var(--accent);font-size:13px}
+#decisions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:8px 0}
+#decisions button{white-space:normal;height:auto;min-height:40px;padding:6px;font-size:14px}
+#decisions [data-mode^=deny]{border-color:#e28f99;background:#fff2f3;color:#b11e32}
+#dock.light #decisions [data-mode^=deny]{color:#932e20}
+#permissionHint,#approvalHint,#ruleList{font-size:13px;overflow-wrap:anywhere}
+#ruleList .row{border-top:1px solid var(--line);padding:9px 0}
+#ruleList button{flex:none}
+#rulePrefs summary{cursor:pointer;color:var(--accent)}
+#rulePrefs p{font-size:13px;color:var(--muted)}
+#openLibrary{width:100%;justify-content:space-between;margin-top:16px;color:var(--accent)}
+#library{width:min(690px,calc(100% - 20px));max-height:92dvh;border-radius:20px;color:inherit;padding:0;overflow:auto;overflow-wrap:anywhere;background:#fff}
+#library::backdrop{background:#17253666}
+#library h2{margin:0;font-size:19px}
+#library .row{flex-wrap:wrap;gap:8px}
+#library .libraryBar{position:sticky;top:0;padding:12px 20px;background:#fff;z-index:1;border-bottom:1px solid var(--line)}
+#library fieldset{padding:0 20px 18px;min-width:0;border:0;margin:0}
+#library fieldset:disabled{opacity:.65}
+#library button{font-size:14px}
+#library .options{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;margin:12px 0 6px}
+#library .options label,#learnStep{display:flex;align-items:center;gap:7px;font-size:14px;min-height:34px;cursor:pointer}
+#library input[type=checkbox],#learnStep input{accent-color:var(--accent);width:18px;height:18px;flex:none;margin:0}
+#library label:has(:disabled){color:var(--muted)}
+#library input:not([type=checkbox]),#library textarea,#library select{background:#fff;color:inherit;border:1px solid var(--line);border-radius:10px;padding:9px;font:inherit;min-width:0}
+#library input[type=search]{flex:1 1 180px}
+#library select{max-width:100%}
+#library input[type=text],#library textarea{display:block;width:100%;margin:5px 0 14px}
+#library textarea{resize:vertical;max-height:40dvh}
+#library .tools{margin:14px 0}
+#bookRows article{border-top:1px solid var(--line);padding:9px 0}
+#bookRows .bookName{flex:1 1 170px;display:block;text-align:left;white-space:normal;font-size:15px;padding:5px;height:auto;overflow-wrap:anywhere}
+#bookRows small{display:block;margin-top:4px}
+#library .enabled,#bookStatus{color:var(--accent)}
+#library .remove,#bookError{color:#b11e32}
+#bookError:not(:empty),#bookStatus:not(:empty){padding:10px 20px 0}
+#bookSteps article{border-top:1px solid var(--line);padding:12px 0}
+#bookSteps img{display:block;width:100%;margin:8px 0}
+#stepPreview{width:100%;max-height:36dvh;object-fit:contain}
+#retryBooks{margin:8px 20px}
+#previewStep{height:30px;padding:0 8px;font-size:13px}
+@media(max-width:520px){#library fieldset,#library .libraryBar{padding-inline:13px}#library .options{grid-template-columns:1fr}#library button{padding-inline:9px}}
+@media(max-width:530px){#decisions{grid-template-columns:1fr 1fr}#decisions [data-mode^=allow],#approve{grid-column:1}#decisions [data-mode^=deny]{grid-column:2}#denyJob{grid-row:1}#denySession{grid-row:2}#denyAlways{grid-row:3}#review #action{max-height:16dvh}}
+#chats{width:min(520px,calc(100% - 20px));max-height:88dvh;color:inherit;border-radius:20px;padding:0;overflow:auto}
+#chats::backdrop{background:#17253666}
+#chats .chatHead{position:sticky;top:0;background:#fff;padding:12px 16px;border-bottom:1px solid var(--line)}
+#chats h2{flex:1;font-size:17px;margin:0;overflow-wrap:anywhere}
+#chats .icon{flex:none}
+#chatBody{padding:14px 16px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+#chatBody button.chatCard{display:block;width:100%;text-align:left;height:auto;padding:12px 14px;white-space:normal}
+#chatBody .selected{border-color:#9ca5d6;background:#eef0ff}
+#chatBody strong{overflow-wrap:anywhere}
+#chatBody .jump{font-size:13px;color:var(--accent);flex:none}
+#chatBody .excerpt{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:5px}
+#chatBody article{display:grid;gap:6px}
+#chatBody p{border-radius:14px;font-size:14px;margin:0;padding:10px 13px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;background:#f6f8fa;max-width:95%}
+#chatBody .question{justify-self:end;background:#eef0ff;color:#5059a8}
+#chatBody .match{outline:1px solid var(--accent)}
+#useChat{position:sticky;bottom:12px;display:flex;margin:0 auto 14px}
+#workDialog{width:min(540px,calc(100% - 18px));max-height:90dvh;overflow:auto;padding:18px;color:inherit;border-radius:20px}
+#workDialog::backdrop{background:#17253666}
+#workDialog h2,#workDialog h3{margin:0;font-size:17px}
+#workDialog h3{font-size:15px}
+#workDialog .row{gap:6px;flex-wrap:wrap;margin:8px 0}
+#workDialog button,#workDialog select{font-size:14px;padding:0 10px;height:36px}
+#workDialog select,#workDialog textarea{background:#fff;border:1px solid var(--line);color:inherit;border-radius:10px;width:100%}
+#workDialog textarea{min-height:70px;font-size:15px}
+#workDialog section{border-top:1px solid var(--line);margin-top:14px;padding-top:10px}
+#workDialog article{padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere;white-space:pre-wrap}
+#workDialog article .row{margin:5px 0 0}
+#workDialog article button{height:30px}
+#workDialog #runningTask{color:var(--accent);overflow-wrap:anywhere;max-height:15dvh;overflow:auto;white-space:pre-line}
+#workDialog .sharedStatus{padding:10px 0;border-block:1px solid var(--line);margin:8px 0 12px}
+#workDialog .sharedStatus .row{margin:0 0 4px}
+#workDialog #queueStop{color:#b11e32;background:#fff2f3;border-color:#e28f99}
+#queueSync.online{color:var(--accent)}
+#queueSync::before{content:'●';margin-right:5px}
+#workDialog #workError{color:#b11e32}
+
+/* Workspace toolbar */
+#deskTools{position:fixed;inset:58px 12px auto auto;margin:0;padding:6px;width:244px;max-height:calc(100dvh - 72px);border-radius:14px;color:inherit;background:#fff}
+#deskTools button{width:100%;height:44px;justify-content:flex-start;gap:12px;padding:0 12px;background:transparent;border:none;border-radius:8px;font-size:14px}
+#deskTools button:hover{background:#e9eef3}
+#deskTools button:after{content:attr(aria-label)}
+#deskTools #exit{color:#b11e32;border-top:1px solid var(--line);margin-top:4px}
+#workspace{--rail:0px}
+#sidePanel{position:absolute;inset:66px auto 0 0;z-index:3;background:#f6f8fa;width:min(252px,85vw);padding:16px 12px;overflow:auto;border-right:1px solid var(--line)}
+#sidePanel button{width:100%;justify-content:flex-start;gap:11px;border:0;background:none;border-radius:9px;padding:0 12px;height:42px;color:#344559;text-align:left}
+#sidePanel button:hover{background:#e9eef3}
+#sidePanel #sideNew{color:var(--accent);background:#eef0ff;margin-bottom:10px;font-weight:600}
+#sideCount{margin-left:auto;font-size:13px;background:#e9eef3;padding:1px 8px;border-radius:6px}
+#sidePanel h2{font-size:13px;font-weight:500;color:var(--muted);border-top:1px solid var(--line);margin:14px 0 6px;padding:18px 12px 4px}
+#sideList button span{overflow:hidden;text-overflow:ellipsis}
+#sideList button[aria-current=true]{background:#eef0ff;color:#384384;font-weight:600}
+#sideList button[aria-current=true]:before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
+#sideList small{margin-left:auto}
+#sideShade{display:none}
+
+/* Reserve space for the composer outside the remote image. */
+#workspace{display:grid;grid-template-rows:66px minmax(0,1fr) auto;grid-template-columns:var(--rail) minmax(0,1fr)}
+#workspace #stage{grid-area:2/2;position:relative;inset:auto;min-height:0;min-width:0}
+#workspace.wide header{inset:0 0 auto;width:100%;max-width:none;height:66px;opacity:1;border-radius:0}
+#workspace #dock{grid-area:3/2;position:static;transform:none;width:min(760px,100% - 20px);justify-self:center;margin:8px 0 max(10px,env(safe-area-inset-bottom));max-height:min(58dvh,100dvh - 124px);border-radius:16px;box-shadow:none}
+#workspace>#dock:not(.light){color-scheme:dark;background:#191e27;color:#f7f7fa;--accent:#bec7ff;--muted:#c2cbd6;--line:#ffffff35}
+#workspace>#dock:not(.light) .primary{color:#171d46;background:var(--accent)}
+#workspace>#dock:not(.light) button:not(.plain,.primary){background:#293544;color:#fff}
+#workspace>#dock:not(.light) .plain:hover{background:#ffffff20}
+#workspace>#dock:not(.light) textarea::placeholder{color:#c9d1dc}
+#workspace>#dock:not(.light) #decisions [data-mode^=deny]{color:#ffb8af;background:#48262c}
+#workspace>#dock:not(.light) #auto:checked:before{background:#171d46}
+#stopResult:not(:empty){position:absolute;right:10px;top:100%;max-width:calc(100% - 20px);padding:8px 14px;background:#262f3c;border-radius:8px;color:white}
+@media(min-width:861px){
+ #workspace:has(#sidePanel:not([hidden])){--rail:252px}
+}
+@media(max-width:860px){
+ #workspace:has(#sidePanel:not([hidden])) #sideShade{display:block;position:absolute;inset:66px 0 0;height:auto;border:none;background:#0007;z-index:3;border-radius:0}
+ #workspace.wide #sidePanel{top:66px;z-index:3}
+}
+#stage:has(#screen:not([hidden])) #empty{display:none}
+#empty{position:relative;z-index:1;padding:12px;max-height:100%;overflow:auto;max-width:100%}
+#empty strong{display:block;font-size:18px;color:#182431;font-weight:600}
+#pausedInfo p{margin:4px 0 16px;font-size:14px}
+#empty #showLive svg{margin:0;width:17px;height:17px}
+#showLive{padding-inline:18px;height:42px}
+#manualReason:not(:empty){display:block;margin-top:12px}
+#empty:has(#pausedInfo:not([hidden]))>svg{color:#49596a}
+#dock.mini .destination{display:none}
+.destination{white-space:nowrap}
+#enqueue .destination{display:block;margin:8px 0 3px}
+.modeHelp{display:block;line-height:1.5;padding:4px 5px 0;color:var(--muted)}
+
+#workspace #dock:not(.mini){box-shadow:0 3px 12px #192a3910;padding:8px 10px;border-radius:18px}
+#dock:not(.mini) #fold{width:36px;height:40px;color:var(--muted)}
+#dock:not(.mini):not(.working):not(.notice) #status{display:none}
+#workspace:not(.controlling) #dock:not(.mini):not(.working):not(.notice){
+ display:grid;grid-template-columns:36px minmax(0,1fr);gap:4px;align-items:start
+}
+#dock:not(.mini) #grip{min-height:42px}
+#composer{min-width:0}
+#prompt{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:center}
+#prompt .between{gap:5px;flex-wrap:wrap}
+#prompt #task{font-size:16px;line-height:24px;padding:9px 6px;margin:0;min-width:0;border:0;outline:none}
+#workspace #dock:has(#task:focus-visible){border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+#workspace #dock.light:has(#task:focus-visible){border-color:#5059a8;box-shadow:0 0 0 1px #5059a8}
+#cmdInfo{color:var(--muted);width:38px}
+#cmdInfo[aria-expanded=true]{background:#8395a526;color:inherit}
+#prompt #start{margin:0 1px 0 2px}
+#cmdDetails{grid-column:1/-1;border-top:1px solid var(--line);margin:0 4px 4px;padding-top:6px}
+#cmdDetails small{display:block;padding:0;white-space:normal}
+#cmdDetails #sendHint{margin-top:5px}
+#prompt label.mode{min-height:40px;white-space:nowrap}
+@media(max-width:580px){
+ #prompt{grid-template-columns:minmax(0,1fr);gap:2px}
+ #prompt .between{justify-content:flex-start}
+ #prompt #start{margin-left:auto}
+ #workspace:not(.controlling) #dock:not(.mini):not(.working):not(.notice){display:block}
+ #dock:not(.mini):not(.working):not(.notice) #grip{float:right;position:relative;z-index:1}
+ #dock:not(.mini):not(.working):not(.notice) #prompt{display:block}
+ #dock:not(.mini):not(.working):not(.notice) #task{width:calc(100% - 40px)}
+ #cmdDetails{clear:both;margin-top:7px}
+}
+@media(max-height:570px){
+ #empty>svg{display:none}
+ #empty{padding:5px}
+ #pausedInfo p,#manualReason:not(:empty){margin:3px 0}
+}
+
+#login{width:min(430px,100%)}
+#login #codeHelp{margin:0 0 16px;overflow-wrap:anywhere}
+#login code{color:#5059a8}
+#loginDuration{display:block;width:100%;font:inherit;color:inherit;background:#fff;border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin-top:6px}
+#loginDuration:focus-visible{outline:2px solid var(--accent)}
+#login #durationHelp{margin:5px 0 12px}
+.pausedActions,#jobStrip{display:flex;justify-content:center;align-items:center;gap:10px;flex-wrap:wrap}
+#writeNow{height:42px}
+#jobStrip{margin-top:10px;gap:4px;font-size:14px}
+#jobStrip button,.rulesLink,#workDialog .rulesLink{height:36px;color:var(--accent);font-size:14px;padding:0 8px;text-decoration:underline;text-underline-offset:3px}
+#dock.light .rulesLink{color:#5059a8}
+#empty #manualReason:not(:empty){margin-top:2px}
+#workspace #empty{max-width:min(100%,530px);padding-inline:6px}
+#empty{scrollbar-width:thin}
+@media(max-width:560px){
+ #empty>svg{width:36px;height:36px;margin-bottom:8px}
+ #pausedInfo p{margin-bottom:12px}
+ #jobStrip{margin-top:6px}
+}
+@media(max-height:570px){#jobStrip{margin:0}#pausedInfo p{margin:2px 0}}
+#jobCounts.stale:after{content:' · ข้อมูลอาจล่าช้า'}
+#dock:not(.mini) #status{white-space:normal;overflow-wrap:anywhere;line-height:1.45;padding:4px 6px}
+
+/* Shared command and screen controls */
+#workspace header{
+ --bar-surface:white;--bar-edge:#97a6b5;--bar-size:40px;
+ background:#fff;border-bottom:1px solid #cbd5df;
+ justify-content:flex-start;padding:0 16px;gap:8px
+}
+#deskActions{margin-left:auto;gap:8px;flex:none}
+#workspace header :is(#sideToggle,#fold,#toggle,#manual,#stop,#moreTools){
+ height:var(--bar-size);padding:0 13px;gap:8px;border-radius:12px;
+ border:1px solid var(--bar-edge);background:var(--bar-surface);
+ color:#182431;font:500 14px/1.3 "Segoe UI",Tahoma,sans-serif
+}
+#workspace header #moreTools{flex:none;width:auto;color:#182431;border-color:#97a6b5;background:#f6f8fa}
+#workspace header #moreTools svg{width:20px;height:20px;stroke-width:2.2}
+#workspace header #deskActions:has(:popover-open) #moreTools{color:var(--accent);border-color:var(--accent);background:#eef0ff}
+@media(max-width:960px){
+ #workspace header #moreTools{width:var(--bar-size);padding:0}
+ #moreTools span{display:none}
+}
+#workspace header #sideToggle{width:var(--bar-size);padding:0;flex:none;background:transparent;border-color:transparent;color:#344559}
+#workspace header :is(#sideToggle,#fold,#toggle,#manual,#moreTools):enabled:hover,
+#workspace header #sideToggle[aria-expanded=true]{background:#e9eef3;color:var(--accent)}
+#workspace header #dock.mini{flex:0 1 auto;width:auto;min-width:0;max-width:min(350px,35vw);background:none;color:inherit;border:none;border-radius:12px;padding:0;margin:0;overflow:visible;backdrop-filter:none}
+#workspace header #grip{gap:10px}
+#workspace header #status{order:2}
+#workspace header #dock:not(.working) #status{display:none}
+#workspace header #fold{width:auto;flex:none}
+#workspace header #fold:after{content:'คำสั่ง'}
+#workspace header #fold svg{color:var(--accent)}
+#workspace header #toggle:after{content:attr(aria-label)}
+#workspace header #toggle{color:var(--accent);background:#eef0ff;border-color:#9ca5d6}
+#workspace header #toggle svg{width:17px;height:17px}
+#workspace header #manual:disabled{opacity:1;color:#49596a;background:#f6f8fa;border-color:#cbd5df}
+#workspace.controlling header #manual{background:var(--accent);color:#fff}
+#workspace header #stop{background:#fff2f3;color:#b11e32;border-color:#e28f99;font-weight:600}
+#workspace header #stop svg{color:#b11e32}
+#workspace header #stop:hover{background:#762631;color:#fff}
+#workspace header #stop:active{background:#982636}
+#stop .stopText b{font-weight:inherit}
+#stop .stopText small{font:inherit;color:inherit}
+#deskTools{background:var(--bar-surface);border-color:var(--bar-edge)}
+@media(max-width:930px){
+ #workspace header #status{display:none}
+}
+@media(max-width:760px){
+ #workspace header{padding:0 8px;gap:5px}
+ #deskActions{gap:5px}
+ #workspace header #stop{padding-inline:10px}
+ #stop .stopText small{display:block;font-size:12px;padding:0;border:none;margin:0}
+ #workspace header #toggle:after{display:none}
+ #workspace header #toggle{width:var(--bar-size);padding:0}
+ #workspace header #manual{max-width:110px;padding:0 8px;white-space:normal;font-size:13px}
+}
+@media(max-width:540px){
+ #workspace header #fold:after{display:none}
+ #workspace header #fold{width:var(--bar-size);padding:0}
+ #workspace header #stop{padding:0 6px;font-size:13px}
+ #workspace header #manual{max-width:84px;padding:0 4px}
+}
+@media(max-width:425px){
+ #workspace header{--bar-size:38px;padding:0 5px;gap:3px}
+ #deskActions{gap:3px}
+ #workspace header #stop svg{display:none}
+ #workspace header #stop{padding:0 5px}
+ #workspace header #manual{max-width:76px}
+}
+@media(max-width:365px){
+ #workspace header{--bar-size:34px;padding:0 3px;gap:2px}
+ #deskActions{gap:2px}
+ #workspace header #stop b{display:none}
+ #workspace header #stop small{font-size:12px}#workspace header #stop small span{display:none}#workspace header #stop{padding-inline:10px;height:40px}
+ #workspace header #manual{max-width:66px;font-size:12px;line-height:1.15}
+}
+
+/* White surfaces, readable controls and focus states */
+button:not(.plain):not(.primary){border-color:#9fadb9}
+button:disabled{opacity:1;cursor:not-allowed;background:#eef1f4;color:#5c6875;border-color:#cbd5df}
+select,input,textarea{accent-color:var(--accent)}
+select:focus-visible,summary:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+input::placeholder,textarea::placeholder{color:#576575;opacity:1}
+#login input,#loginDuration,#settings select,#settings #repo,#taskSearch,#workDialog select,#workDialog textarea,#library :is(input,textarea,select){border-color:#7c8b9b}
+#login{border-radius:20px}
+#login input,#loginDuration{background:#fff}
+#empty strong{font-size:20px}
+#empty:has(#pausedInfo:not([hidden]))>svg{color:#5964aa}
+#empty #showLive{color:var(--text)}
+#workspace:has(#dock:not(.mini)) #writeNow[aria-controls="composer"]{display:none}
+#workspace:has(#dock:not(.mini)) #showLive{background:var(--accent);color:white;border-color:var(--accent)}
+#workspace:has(#dock:not(.mini)) #showLive:hover{background:#384384}
+#workspace #dock #start:disabled{background:#e2e8ee;color:#586574;cursor:not-allowed}
+#workspace #dock:not(.light) #start:disabled{background:#344252;color:#bfccd9}
+#draftInfo{grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;gap:3px 12px;margin:0 6px 3px;color:var(--muted);font-size:13px;line-height:1.6}
+#draftMode{color:var(--accent);font-weight:600}
+#draftKeys{margin-left:auto}
+#prompt:has(#cmdDetails:not([hidden])) #draftInfo{display:none}
+@media(max-width:700px){#draftInfo{margin-top:5px}#draftKeys{margin-left:0;width:100%}}
+@media(max-width:490px){#workspace header #stop small span{display:none}}
+@media(max-width:365px){#workspace header #stop{padding-inline:5px}}
+#sidePanel #sideNew{background:#fff;color:#5059a8;border:1px solid #a7afda}
+#sidePanel #sideNew:hover,#sidePanel #sideNew:focus-visible{background:#eef0ff}
+#sideCount{color:#334559;background:#e3e9ee}
+#workspace header #stop:hover svg,#workspace header #stop:active svg{color:white}
+#workspace header #stop:active{color:white}
+#workspace header #toggle{border-color:#a0a9da}
+#deskTools{box-shadow:0 8px 26px #1725361a;border-color:var(--line)}
+#deskTools #exit:hover{background:#fff2f3}
+#dock.light button.primary:hover:enabled{background:#384384}
+#dock.light button:disabled{background:#eef1f4;color:#536170}
+#dock.light #auto{border:0}
+#dock.light #auto:disabled{opacity:.7}
+#dock.light #review{border:1px solid #dbb367}
+#dock.light #reason{color:#754400}
+#dock.light #decisions [data-mode^=deny]{color:#a11d2e}
+#workspace>#dock.light .modeHelp{color:var(--muted)}
+#drawer,#settings,#workDialog,#library,#chats{color:var(--text)}
+#workDialog #queueStop:hover{background:#ffdee2}
+#chatBody .selected{border-color:#9ca5d6}
+#taskList .viewSession{border-color:#9ca5d6}
+#workspace header #moreTools{border-color:#92a2b1}
+#workspace header #manual:disabled{color:#526172;background:#f1f4f6}
+#workspace header #sideToggle[aria-expanded=true]{background:#eef0ff}
+#workspace header #moreTools:hover,#workspace header #fold:hover{background:#eef0ff}
+#modelError:not(:empty){color:#a51f32;background:#fff2f3;padding:8px 10px;border-radius:8px;overflow-wrap:anywhere}
+@media(max-width:390px){#workspace header #stop small span{display:none}}
+</style></head>
+<body>
+<svg width="0" height="0" style="position:absolute;width:0;height:0"><defs>
+<symbol id="logo" viewBox="0 0 24 24"><path d="M4 7 12 2l8 5v10l-8 5-8-5zM4 7l8 5 8-5M12 12v10M8 5l8 5v5l-4 2.5-4-2.5v-5l8-5"/></symbol>
+<symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="3"/><path d="M12 17v4m-5 0h10"/></symbol>
+<symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+<symbol id="expand" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></symbol>
+<symbol id="shrink" viewBox="0 0 24 24"><path d="M9 3v6H3m18 0h-6V3m0 18v-6h6M3 15h6v6"/></symbol>
+<symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></symbol>
+<symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></symbol>
+</defs></svg>
+<div id="gate"><form id="login">
+<div class="brand"><svg><use href="#logo"/></svg>Qwen <span>Computer Use</span></div>
+<h1>เชื่อมต่อหน้าจอ</h1><p class="row"><svg><use href="#monitor"/></svg><span id="hostName">ATA-MA-WD2633</span></p>
+<label for="code">รหัสเข้าถึง</label><input id="code" aria-describedby="codeHelp" required type="password" placeholder="Access code" autocomplete="off">
+<small id="codeHelp">บนเครื่องปลายทาง ดูรหัสบรรทัด Access code ใน <code>C:\Qwen\computer-use\private\access.txt</code> แล้วปิดไฟล์ก่อนเชื่อมต่อ</small>
+<label for="loginDuration">จำการเชื่อมต่อในเบราว์เซอร์นี้</label>
+<select id="loginDuration" aria-describedby="durationHelp"></select>
+<small id="durationHelp">หากใช้เครื่องร่วมกับผู้อื่น เลือก “ไม่จำ”</small>
+<button class="primary">เชื่อมต่อและดูภาพสด <svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+<small>เว็บจะแสดงภาพสดทั้งจอทันทีที่เชื่อมต่อ แม้ยังไม่มีงาน โปรดปิดข้อมูลส่วนตัวก่อนเริ่ม</small>
+</form></div>
+<main id="workspace" hidden>
+<header><button class="plain icon" id="sideToggle" aria-controls="sidePanel" aria-expanded="false" title="เซสชันและคิวงาน" aria-label="เซสชันและคิวงาน"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 4v16"/></svg></button>
+<div class="row" id="deskActions">
+<button id="toggle" title="พักภาพสด" aria-label="พักภาพสด"><svg><use href="#pause"/></svg></button>
+<button id="manual" aria-describedby="manualReason" disabled>ควบคุมเอง</button>
+<button id="stop" aria-label="หยุดฉุกเฉินและพักทุกคิวที่มีงานรอ" title="หยุดงานทันทีและพักทุกคิวที่มีงานรอ"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 2h8l6 6v8l-6 6H8l-6-6V8z"/><rect x="8" y="8" width="8" height="8" rx="1" fill="currentColor" stroke="none"/></svg><span class="stopText">หยุด<b>ฉุกเฉิน</b><small>และพักทุกคิว<span>ที่มีงานรอ</span></small></span></button><span id="stopResult" role="status"></span>
+<button id="moreTools" popovertarget="deskTools" title="เครื่องมือเพิ่มเติม" aria-label="เมนูเครื่องมือเพิ่มเติม"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>เมนู</span></button>
+<div id="deskTools" popover class="glass" role="group" aria-label="เครื่องมือเพิ่มเติม">
+<button id="history" title="ผลลัพธ์และประวัติ" aria-label="ผลลัพธ์และประวัติ"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2-5.6L3 9m0-6v6h6m3-2v5l3 2"/></svg></button>
+<button id="full"  title="เต็มจอ" aria-label="เต็มจอ"><svg><use href="#expand"/></svg></button>
+<button id="prefs"  title="ตั้งค่า" aria-label="ตั้งค่า"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><path d="M10 2h4l.7 2.6 2 .9 2.4-1.2 2.1 3.5-2 2v4.4l2 2-2.1 3.5-2.4-1.2-2 .9L14 22h-4l-.7-2.6-2-.9-2.4 1.2-2.1-3.5 2-2V9.8l-2-2 2.1-3.5 2.4 1.2 2-.9z"/></svg></button>
+<button id="exit" title="ตัดการเชื่อมต่อ" aria-label="ตัดการเชื่อมต่อ"><svg viewBox="0 0 24 24"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></svg></button>
+</div>
+</div></header>
+<button id="sideShade" aria-label="ปิดแถบข้าง" tabindex="-1"></button>
+<nav id="sidePanel" aria-label="เซสชันและคิวงาน" hidden>
+<button id="sideNew" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg>เซสชันใหม่</button>
+<button id="sessionsButton" aria-haspopup="dialog"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v13H9l-5 4v-4H3zM8 9h8M8 13h4"/></svg>เซสชันทั้งหมด</button>
+<button id="openQueue" aria-haspopup="dialog"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/></svg>คิวงาน<span id="sideCount">0</span></button>
+<h2>เซสชันของคุณ</h2>
+<div id="sideList"></div>
+</nav>
+<dialog id="chats" class="glass" aria-labelledby="chatTitle">
+<div class="row chatHead"><button id="backChats" class="plain icon" aria-label="กลับไปรายการเซสชัน" hidden>←</button><h2 id="chatTitle">เซสชันแชต</h2><button id="closeChats" class="plain icon" aria-label="ปิดเซสชันแชต"><svg><use href="#x"/></svg></button></div>
+<div id="chatBody"></div>
+<button id="useChat" class="primary" hidden>เปิดคิวของเซสชันนี้</button>
+</dialog>
+<dialog id="workDialog" class="glass" aria-labelledby="workTitle">
+<div class="row between"><h2 id="workTitle">เซสชันและคิวงาน</h2><button id="closeWork" class="plain icon" aria-label="ปิดคิว"><svg><use href="#x"/></svg></button></div>
+<select id="spaceList" aria-label="เซสชันงาน"></select>
+<div class="row"><button id="newSpace">＋ เซสชันใหม่</button><button id="renameSpace">เปลี่ยนชื่อ</button><button id="deleteSpace">ลบเซสชัน</button></div>
+<div class="row between"><small id="memoryInfo" role="status"></small><button id="forgetChat" class="plain">ล้างความจำ</button></div>
+<div class="sharedStatus">
+<div class="row between"><b>คิวร่วมทุกเครื่อง</b><small id="queueSync" role="status">กำลังเชื่อมต่อ</small></div>
+<div id="runningTask" role="status"></div>
+<div class="row" id="runActions" hidden><button id="queueReview" class="primary" hidden>ตรวจคำขออนุมัติ</button><button id="queueStop">■ หยุดงาน</button></div>
+</div>
+<form id="enqueue">
+<small class="destination"></small><textarea id="nextTask" maxlength="2000" placeholder="พิมพ์คำสั่งเพื่อเพิ่มลงคิว…" aria-label="คำสั่งใหม่ในคิว" required></textarea>
+<div class="row between"><label><input type="checkbox" aria-describedby="queueHelp" id="nextAuto" checked> อัตโนมัติ</label><button class="primary" id="addTask">＋ เพิ่มงาน</button></div><button type="button" class="rulesLink plain" aria-haspopup="dialog">ดูสิทธิ์</button><small id="queueHelp" class="modeHelp" aria-live="polite"></small>
+</form>
+<div id="workError" role="alert"></div>
+<section><div class="row between"><h3 id="waitingTitle">งานที่รอ</h3><div class="row"><button id="pauseQueue"></button><button id="clearQueue">ล้างคิว</button></div></div>
+<small>พักคิวเฉพาะเซสชันที่เลือกเมื่อจบงานปัจจุบัน หยุดงานจะหยุดทันทีและพักทุกคิวที่มีงานรอ</small>
+<div id="waitingList"></div></section>
+<section><h3>ผลลัพธ์ในเซสชันนี้</h3><div id="workResults"></div></section>
+<small>แสดง 30 ผลลัพธ์ล่าสุด ดูประวัติทั้งหมดได้ที่ “เซสชัน” ระบบเก็บแชตและความจำแยกไฟล์จนกว่าจะลบเซสชัน ทุกเครื่องที่เข้าสู่ระบบนี้สามารถเปิด ใช้งานต่อ และลบแชตร่วมกันได้</small>
+</dialog>
+<dialog id="library" class="glass" aria-labelledby="libraryTitle">
+<div class="row between libraryBar"><h2 id="libraryTitle">คลังคู่มือและความจำ</h2><button id="closeLibrary" class="plain icon" aria-label="ปิดคลังคู่มือ"><svg><use href="#x"/></svg></button></div>
+<div id="bookStatus" role="status"></div><div id="bookError" role="alert"></div>
+<button id="retryBooks" hidden>โหลดใหม่</button>
+<fieldset id="bookControls">
+<section id="bookList">
+<div class="options">
+<label><input type="checkbox" id="learn">เรียนรู้จากขั้นตอนที่อนุมัติ</label>
+<label><input type="checkbox" id="photos">เก็บภาพก่อนทำขั้นตอน</label>
+<label><input type="checkbox" id="retrieve">ใช้คู่มือแนะนำขั้นตอน (RAG)</label>
+<label><input type="checkbox" id="visual">ให้ AI ดูภาพตัวอย่างด้วย</label>
+</div>
+<div class="dim">ใช้ร่วมกันทุกเซสชันบนเครื่องนี้ ผู้ที่เข้าสู่ระบบดูและแก้ไขได้ ภาพอาจมีข้อมูลส่วนตัว ปิดการเก็บภาพหรือยกเลิกที่ขั้นอนุมัติได้ การปิดจะเก็บข้อมูลเดิมไว้</div>
+<div class="row tools"><button id="newBook" class="primary">＋ เพิ่มคู่มือ</button><button id="importAtraq" title="นำเข้าเฉพาะหน้าจอที่รองรับจาก C:\ATRAQ">นำเข้า ATRAQ</button><button id="exportBooks">ส่งออก JSON</button><button id="reloadBooks">โหลดใหม่</button></div>
+<div class="row"><input id="bookSearch" type="search" placeholder="ค้นหาชื่อหรือเนื้อหา…" aria-label="ค้นหาคู่มือ"><select id="bookFilter" aria-label="แหล่งที่มา"><option value="">ทุกแหล่ง</option><option value="approval">จากการอนุมัติ</option><option value="atraq">ATRAQ</option><option value="manual">เพิ่มเอง</option></select></div>
+<p id="bookCount" class="dim" role="status"></p><div id="bookRows"></div>
+</section>
+<section id="bookDetail" hidden>
+<div class="row between tools"><button id="backBooks">‹ กลับรายการ</button><span class="dim" id="bookSource"></span></div>
+<label>ชื่อคู่มือหรือคำสั่ง<input id="bookTitle" type="text" maxlength="240" required></label>
+<label>คำแนะนำสำหรับ AI<textarea rows="5" id="bookNote" maxlength="1500" placeholder="อธิบายขั้นตอนและสิ่งที่ควรเห็น หลีกเลี่ยงข้อมูลลับ"></textarea></label>
+<div class="row between tools"><button id="saveBook" class="primary">บันทึกคู่มือ</button><button id="deleteBook" class="remove">ลบคู่มือ</button></div>
+<div id="bookSteps"></div>
+</section>
+</fieldset></dialog>
+<dialog id="settings" class="glass" aria-labelledby="settingsTitle">
+<div class="row between"><h2 id="settingsTitle">ตั้งค่า</h2><button id="closePrefs" class="plain icon" aria-label="ปิดการตั้งค่า"><svg><use href="#x"/></svg></button></div>
+<details id="rulePrefs"><summary>จัดการสิทธิ์ที่จำไว้</summary>
+<p>กฎถาวรใช้ร่วมกันบนเครื่องนี้ กฎของเซสชันสิ้นสุดเมื่อออกจากระบบหรือเซสชันหมดอายุ การลบกฎมีผลกับขั้นตอนถัดไป</p>
+<div id="ruleList" role="status"></div></details>
+<button id="openLibrary" aria-haspopup="dialog">คลังคู่มือและความจำ <span aria-hidden="true">›</span></button>
+<p class="dim" role="status" id="libraryUnavailable" hidden>โหลดคลังไม่ได้ หากเพิ่งอัปเดต ให้รีสตาร์ตบริการ Computer Use เมื่อไม่มีงานค้าง แล้วรีเฟรชหน้านี้</p><hr>
+<section id="models">
+<label>โมเดล Computer Use บนเครื่อง<select id="model" disabled></select></label>
+<p class="dim">ใช้ร่วมกันทุกอุปกรณ์ • ต้องมีไฟล์ mmproj สำหรับอ่านหน้าจอ</p>
+<details id="installer"><summary>＋ ติดตั้งโมเดลจาก Hugging Face</summary>
+<label>คลังโมเดลสาธารณะ<input id="repo" placeholder="owner/repo หรือ URL ของคลัง" autocomplete="off"></label>
+<div id="localVariants" class="dim" role="status"></div>
+<button id="lookup">ดูไฟล์ในคลัง</button>
+<div id="choices" hidden>
+<p id="gpuInfo" class="dim"></p>
+<label>โมเดล GGUF <span id="weightState"></span><select id="weights"></select></label>
+<label>ไฟล์ประมวลผลภาพ (mmproj) <span id="visionState"></span><select id="projector"></select></label>
+<div id="duplicateNote" class="dim"></div>
+<div id="gpuFit" role="status"></div>
+<p class="dim">เลือกเฉพาะคลังที่เชื่อถือได้และรุ่นที่รองรับภาพใน llama.cpp</p>
+<button class="primary" id="install"></button>
+</div></details>
+<div id="transfer" hidden><progress id="download"></progress><button id="cancelInstall">ยกเลิกดาวน์โหลด</button></div>
+<div class="dim" id="modelStatus" role="status"></div>
+<div class="dim" id="modelError" role="alert"></div>
+</section><hr>
+<label>ความถี่ภาพสด<select id="rate"><option value="150">เร็ว</option><option value="240">ปกติ</option><option value="650">ประหยัดข้อมูล</option></select></label>
+<label>สีช่องคำสั่ง<select id="theme"><option value="auto">ตามธีมเว็บ</option><option value="light">ขาว</option><option value="dark">เทาเข้ม</option></select></label>
+<hr>
+<label>จำการเชื่อมต่อ<select id="remember">
+<option value="0">ไม่จำ</option><option value="900">15 นาที</option><option value="3600">1 ชั่วโมง</option>
+<option value="28800" selected>8 ชั่วโมง</option><option value="86400">1 วัน</option>
+<option value="604800">7 วัน</option><option value="2592000">30 วัน</option>
+<option value="forever">จนกว่าจะออกจากระบบ</option></select></label>
+<small id="expiry" role="status"></small>
+<p class="dim">เปิดเว็บเดิมในเบราว์เซอร์นี้ได้โดยไม่ต้องใส่รหัสซ้ำ การเปลี่ยนระยะเวลาจะเริ่มนับใหม่ทันที ควรใช้เฉพาะเครื่องส่วนตัว</p>
+<hr><button id="signout">ออกจากระบบ</button>
+</dialog>
+<div id="stage"><div id="empty"><svg><use href="#monitor"/></svg><strong id="hint">กำลังรับภาพหน้าจอ</strong>
+<div id="pausedInfo" hidden>
+<p id="pauseNote">สั่งงานได้โดยไม่ต้องเปิดภาพสด งานเดิมยังทำต่อได้</p>
+<div class="pausedActions">
+<button id="writeNow" class="primary" type="button" aria-controls="composer">เขียนคำสั่ง</button><button id="showLive"><svg aria-hidden="true"><use href="#play"/></svg>เปิดภาพสด</button></div>
+<div id="jobStrip"><span id="jobCounts" role="status">กำลังตรวจสอบคิว</span><button id="viewJobs" class="plain" aria-haspopup="dialog">ดูคิวงาน</button></div></div>
+<small id="manualReason"></small></div>
+<div id="picture"><img id="screen" draggable="false" hidden alt="จอหลักของ ATA-MA-WD2633"><div id="marker" hidden></div></div></div>
+<textarea id="remoteKeys" tabindex="-1" aria-label="พิมพ์บนเครื่องปลายทาง" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" disabled></textarea>
+<section id="dock" class="glass"><div class="row" id="grip">
+<span id="status" role="status">พร้อมรับงาน</span>
+<button aria-controls="composer" aria-keyshortcuts="Escape" id="fold" class="plain icon" title="ย่อช่องคำสั่ง" aria-label="ย่อช่องคำสั่ง"><svg viewBox="0 0 24 24"><path id="chevron" d="m6 9 6 6 6-6"/></svg></button></div>
+<div id="composer"><textarea id="handoffNote" rows="2" maxlength="500" hidden placeholder="บอก Qwen ว่าช่วยทำอะไรแล้ว (ไม่บังคับ) อย่าใส่รหัสผ่าน" aria-label="ข้อความก่อนส่งคืน"></textarea><form id="prompt"><textarea rows="1" maxlength="2000" id="task" aria-describedby="draftHost draftMode sendHint" aria-label="คำสั่งสำหรับ Qwen" placeholder="พิมพ์คำสั่ง…"></textarea>
+<div class="row between"><label class="mode"><input type="checkbox" aria-describedby="autoHelp" id="auto" checked>อัตโนมัติ</label>
+<button type="button" id="cmdInfo" class="icon plain" aria-controls="cmdDetails" aria-expanded="false" aria-label="ข้อมูลคำสั่งและสิทธิ์" title="ข้อมูลคำสั่งและสิทธิ์"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/></svg></button><button class="primary icon" id="start" disabled title="ส่งคำสั่ง (Enter)" aria-label="ส่งคำสั่ง"><svg viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button></div><div id="draftInfo" hidden><span id="draftHost"></span><span id="draftMode"></span><span id="draftKeys">Enter ส่ง · Shift + Enter ขึ้นบรรทัดใหม่ · Esc พับ</span></div><div id="cmdDetails" hidden>
+<div class="row between"><small class="destination"></small><button type="button" class="rulesLink plain" aria-haspopup="dialog">ดูสิทธิ์</button></div>
+<small class="modeHelp" id="autoHelp" aria-live="polite"></small>
+<small id="sendHint">Enter ส่ง · Shift + Enter ขึ้นบรรทัดใหม่ · Esc พับช่องคำสั่ง</small>
+</div></form>
+<div id="review" hidden><div id="reason"></div><pre id="action"></pre>
+<div id="approvalHint" role="status"></div>
+<div class="row" id="stepOptions" hidden><label id="learnStep"><input type="checkbox" id="saveStep"><span id="saveStepLabel"></span></label><button id="previewStep">ดูรูป</button></div>
+<img id="stepPreview" hidden alt="ภาพที่ AI ใช้วางแผนและจะเก็บเมื่ออนุมัติ">
+<button id="resumePreview" class="primary" hidden>▶ เปิดภาพสด</button>
+<div id="decisions">
+<button id="approve" data-mode="once" class="primary" aria-describedby="approvalHint" disabled>อนุมัติครั้งนี้</button>
+<button id="allowSession" data-mode="allow-session" disabled>อนุมัติเฉพาะเซสชันนี้</button>
+<button id="allowAlways" data-mode="allow-always" disabled>อนุมัติเสมอ</button>
+<button id="denyJob" data-mode="deny-once">ปฏิเสธในงานนี้</button>
+<button id="denySession" data-mode="deny-session">ไม่อนุมัติในเซสชันนี้</button>
+<button id="denyAlways" data-mode="deny-always">ไม่อนุมัติ (จำถาวร)</button>
+</div><div id="permissionHint"></div></div></div></section>
+<aside id="drawer" class="glass" hidden><div class="row between"><h2>ผลลัพธ์และประวัติ</h2><button class="icon plain" id="close" aria-label="ปิด"><svg><use href="#x"/></svg></button></div>
+<section id="recents">
+<div class="row between"><h3>ประวัติคำสั่ง</h3><button class="plain" id="clearTasks">ล้างทั้งหมด</button></div>
+<small id="taskInfo"></small>
+<input type="search" id="taskSearch" aria-label="ค้นหาคำสั่ง" placeholder="ค้นหาคำสั่ง…" autocomplete="off">
+<div id="taskList"></div>
+<template id="taskRow"><div class="row"><button class="reuse"><span></span><strong>ใช้ซ้ำ</strong></button><button class="viewSession" aria-haspopup="dialog">ดูเซสชัน</button><button class="plain icon" title="ลบคำสั่งนี้" aria-label="ลบคำสั่งนี้"><svg><use href="#x"/></svg></button></div></template>
+</section>
+<b>ผลลัพธ์ล่าสุด</b><pre id="result"></pre><button id="more">ดูย้อนหลัง</button><pre id="log"></pre></aside>
+<div id="error" role="alert"></div></main>
+<script src="/app.js"></script><script src="/library.js"></script></body></html>
