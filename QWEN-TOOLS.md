@@ -4,7 +4,7 @@ Use **Search** to find recent runs or QA evidence; selecting a QA result opens t
 
 **Tools → Manual integrations** lists optional integrations separately. They do not run automatically or receive task prompts, repository files, or run logs. A user must enter the precise lookup fields and confirm every outbound lookup. GitHub reads need an explicitly enabled connector, the optional Python MCP SDK, and a fine-grained read-only credential supplied on the server, never in the UI. Web search is disabled unless an operator opts in and supplies the supported local SearXNG instance; SearXNG can send the supplied words onward to its configured engines. Do not use internal company text as a web query.
 
-\`FindTool\` discovers tools already present in the local model runner. It respects the read-only tool list and does not make integrations callable in a model turn.
+`FindTool` discovers tools already present in the local model runner. It respects the read-only tool list and does not make integrations callable in a model turn.
 
 The Tools icon is from Tabler Icons v3.36.1; license: [third_party/tabler-icons/LICENSE](third_party/tabler-icons/LICENSE).
 
@@ -16,3 +16,12 @@ In Settings → Public GitHub search, enter public keywords and explicitly appro
 ## Reviewed Draft PR publishing in the dashboard
 
 Dashboard runs with GitHub publishing enabled still stop after making their local commit. Use Changes to inspect the exact diff and record a decision. Recording Approve does not send anything to GitHub. A separate Publish reviewed draft action is required, and the run rechecks the recorded approval, unchanged branch/worktree and GitHub origin before any write. GitHub publishing remains off by default. The existing direct CLI workflow is separate from dashboard approval.
+
+
+## Local diagnostics and Cloud Codex patches
+
+Performance displays current Windows and NVIDIA measurements with up to 60 seconds of history while open. Preflight Doctor checks selected model availability, a conservative memory lower bound, and the configured test runner. It does not install dependencies or guarantee that a context size fits.
+
+The Repository setting identifies the working Git repository. New run worktrees live under its .qwen-team/worktrees directory on separate branches; Git metadata stays protected. Review the right-hand Changes and Timeline & QA tabs before publishing.
+
+When Cloud Codex is explicitly enabled, Qwen uses the existing ChatGPT sign-in and configured machine proxy. It sends only bounded, allowlisted tracked UTF-8 files from the run, rejecting sensitive filenames, detected secrets, symlinks, and oversized inputs. Codex proposes a structured patch without workspace write access. Qwen applies only changes bound to the original file snapshot; supported existing text files only. Post-Codex tests require an approved local Docker image and run without network. A failed, empty, or out-of-scope patch does not pass validation. Only opt in for source you may share with ChatGPT.
