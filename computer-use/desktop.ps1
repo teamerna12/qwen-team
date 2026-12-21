@@ -76,6 +76,55 @@ public class Desk {
 }
 '@ -ReferencedAssemblies System.Drawing
 [void][Desk]::SetProcessDPIAware()
+
+# Identify the current hit, never a stored point. A missing ID, a recycled row or
+# an unreadable page cannot establish that a button is the one previously approved.
+function Get-ButtonIdentity($window,$process,$button,$point){
+ $p=$button.Current
+ if($p.ControlType -ne [Windows.Automation.ControlType]::Button -or
+    !$p.IsEnabled -or $p.IsOffscreen -or $p.IsPassword -or
+    !$p.BoundingRectangle.Contains($point.X,$point.Y) -or
+    [string]::IsNullOrWhiteSpace($p.Name) -or [string]::IsNullOrWhiteSpace($p.AutomationId)){return}
+ $root=[Windows.Automation.AutomationElement]::FromHandle($window)
+ if($root.Current.ProcessId -ne $process.Id -or [string]::IsNullOrWhiteSpace($root.Current.Name)){return}
+
+ # A second button with either the same name or the same ID is ambiguous.
+ $type=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
+ $byId=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$p.AutomationId)
+ $byName=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$p.Name,[Windows.Automation.PropertyConditionFlags]::IgnoreCase)
+ $query=[Windows.Automation.AndCondition]::new($type,[Windows.Automation.OrCondition]::new($byId,$byName))
+ $found=$root.FindAll([Windows.Automation.TreeScope]::Descendants,$query)
+ if($found.Count -ne 1 -or ![Windows.Automation.Automation]::Compare($button,$found[0])){return @{ambiguous=$true}}
+
+ # Bind to this process and window instance, including the ancestor view and
+ # document URL. Deliberately omit all coordinates and bounding rectangles.
+ $parts=@('button-v1',$process.Id,$process.StartTime.ToFileTimeUtc().ToString(),$window.ToString())
+ $node=$button
+ $document=$false
+ for($depth=0;$depth -lt 32 -and $node;$depth++){
+  $props=$node.Current
+  $role=$props.ControlType.ProgrammaticName
+  $runtime=$node.GetRuntimeId()
+  if(!$runtime -or $props.ProcessId -ne $process.Id -or $props.IsPassword -or
+     $role -in 'ControlType.DataGrid','ControlType.DataItem','ControlType.ListItem','ControlType.TreeItem','ControlType.Table'){return}
+  $parts+=@(($runtime -join '.'),$role,$props.ClassName,$props.AutomationId,$props.Name)
+  if($role -eq 'ControlType.Document'){
+   $url=$node.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+   if($url -notmatch '^https?://'){return}
+   $parts+=$url
+   $document=$true
+  }
+  if([Windows.Automation.Automation]::Compare($node,$root)){
+   if(!$document -and $process.ProcessName -in 'msedge','chrome','firefox'){return}
+   $bytes=[Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $parts -Compress))
+   $hash=[Security.Cryptography.SHA256]::Create()
+   try{return @{elementKey=[BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-','').ToLowerInvariant()}}
+   finally{$hash.Dispose()}
+  }
+  $node=[Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($node)
+ }
+}
+
 $keys=@{enter=13;tab=9;esc=27;backspace=8;up=38;down=40;left=37;right=39;'ctrl+l'=76;'ctrl+a'=65;'ctrl+t'=84}
 while($line=[Console]::ReadLine()){
  try {
@@ -202,7 +251,8 @@ while($line=[Console]::ReadLine()){
    $h=[Desk]::GetForegroundWindow()
    [uint32]$procId=0
    [void][Desk]::GetWindowThreadProcessId($h,[ref]$procId)
-   $result.app=(Get-Process -Id $procId).ProcessName.ToLowerInvariant()
+   $process=Get-Process -Id $procId
+   $result.app=$process.ProcessName.ToLowerInvariant()
    $kind=if($a.action -eq 'inspect'){$a.kind}else{$a.action}
    if($kind -eq 'article'){$kind='click'}
    $point=[Windows.Forms.Cursor]::Position
@@ -212,9 +262,10 @@ while($line=[Console]::ReadLine()){
    if($kind -eq 'click'){
     $point=New-Object Drawing.Point([int](($b.Width-1)*$a.x/1000),[int](($b.Height-1)*$a.y/1000))
    }
-   $result.inside=([Desk]::GetAncestor([Desk]::WindowFromPoint($point),2) -eq $h)
+   $pointWindow=[Desk]::WindowFromPoint($point)
+   $result.inside=([Desk]::GetAncestor($pointWindow,2) -eq $h)
    $sig="$id/$procId/$kind"
-   if($kind -in 'click','scroll'){$sig+="/$point/"+[Desk]::WindowFromPoint($point)}
+   if($kind -in 'click','scroll'){$sig+="/$point/"+$pointWindow}
    try {
     $el=if($kind -in 'click','scroll'){
      [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($point.X,$point.Y))
@@ -243,11 +294,20 @@ while($line=[Console]::ReadLine()){
       $sig+='/'+$result.href64
      }
     }
-    $sig+='/'+($el.GetRuntimeId() -join '.')+'/'+$result.role+'/'+$props.Name+'/'+$props.BoundingRectangle
+    $hitBounds=$props.BoundingRectangle
+    $sig+='/'+($el.GetRuntimeId() -join '.')+'/'+$result.role+'/'+$result.name+'/'+$hitBounds
    }catch{$result.role='Unknown'}
    $result.stamp=[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($sig)))
+   if($a.action -eq 'inspect' -and $kind -eq 'click' -and $result.inside -and $result.role -eq 'Button'){
+    try{
+     $identity=Get-ButtonIdentity $h $process $el $point
+     if($identity){$result+=$identity}
+    }catch{
+     # Keep the ordinary hit and stamp, but never reuse a moving grant on UIA failure.
+    }
+   }
    if($a.action -ne 'inspect'){
-   if($result.stamp -ne $a.stamp -or [Desk]::GetForegroundWindow() -ne $h){throw 'Target changed'}
+   if($result.stamp -cne $a.stamp -or [Desk]::GetForegroundWindow() -ne $h){throw 'Target changed'}
    foreach($k in 16,17,18,91,92){if([Desk]::GetAsyncKeyState($k) -lt 0){throw 'Modifier pressed'}}
    switch($a.action){
     'browser' {Start-Process -FilePath 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' -ArgumentList 'about:blank'}
@@ -261,7 +321,21 @@ while($line=[Console]::ReadLine()){
      Start-Process -FilePath 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' -ArgumentList '--new-window',$url
     }
     'click' {
-     if(![Desk]::SetCursorPos([int](($b.Width-1)*$a.x/1000),[int](($b.Height-1)*$a.y/1000))){throw 'Cursor blocked'}
+     if($a.elementKey -and (!$result.inside -or $result.role -ne 'Button')){throw 'Button changed'}
+     if(![Desk]::SetCursorPos($point.X,$point.Y)){throw 'Cursor blocked'}
+     if($a.elementKey){
+      # Validate the key after hover. A missing key, ambiguous match or exception stops the click.
+      $identity=Get-ButtonIdentity $h $process $el $point
+      if($identity.elementKey -cne $a.elementKey){throw 'Button changed'}
+      $hit=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($point.X,$point.Y))
+      $now=$hit.Current
+      if(![Windows.Automation.Automation]::Compare($hit,$el) -or !$now.IsEnabled -or $now.IsOffscreen -or
+         $now.IsPassword -or $now.ControlType -ne [Windows.Automation.ControlType]::Button -or $now.Name -cne $result.name -or
+         $now.BoundingRectangle -ne $hitBounds -or [Desk]::GetForegroundWindow() -ne $h -or
+         [Desk]::WindowFromPoint($point) -ne $pointWindow -or
+         [Windows.Forms.Cursor]::Position -ne $point){throw 'Button changed'}
+      foreach($k in 16,17,18,91,92){if([Desk]::GetAsyncKeyState($k) -lt 0){throw 'Modifier pressed'}}
+     }
      [Desk]::Click()
     }
     'type' {[Desk]::TypeText($a.text)}

@@ -65,6 +65,14 @@ function playbooks(root=path.join(__dirname,'dataset'),importScreens=readAtraq){
    const book=books.find(b=>b.id===d.id)
    let message=''
    if(!d.op)return data
+   if(d.op==='preview'){
+    const {task}=d
+    if(typeof task!=='string'||!task.trim()||task.length>2000)throw Error('กรอกคำสั่งที่ต้องการทดสอบไม่เกิน 2,000 ตัวอักษร')
+    if(!settings.retrieve)return {guides:[],message:'เปิด “ใช้คู่มือแนะนำขั้นตอน (RAG)” ก่อนทดสอบ'}
+    if(secret.test(task))return {guides:[],message:'คำสั่งอาจมีข้อมูลส่วนตัว กรุณานำข้อมูลนั้นออกก่อนทดสอบ'}
+    const result=recall(task.trim())
+    return result?{guides:result.guides}:{guides:[],message:'ไม่พบคู่มือที่เปิดใช้งานและตรงกับคำสั่งนี้'}
+   }
    if(d.op==='photo'){
     const name=book?.steps.find(s=>s.image&&s.image===d.image)?.image
     if(!name)throw Error('ไม่พบรูป')

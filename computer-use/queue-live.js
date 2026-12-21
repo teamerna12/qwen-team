@@ -1,11 +1,12 @@
 'use strict'
-// Explicit integration test. Uses a real Windows desktop and opens Calculator.
+// --playbooks uses a simulated desktop and planner. Other modes use the real Windows desktop.
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict')
-const {spawn}=require('node:child_process')
+const {spawn,execFileSync}=require('node:child_process')
 const {once}=require('node:events')
 const {setTimeout:delay}=require('node:timers/promises')
 const {chromium}=require(process.env.USERPROFILE+'/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright')
 async function run(){
+ fs.mkdirSync(path.join(__dirname,'private'),{recursive:true})
  const dir=fs.mkdtempSync(path.join(__dirname,'private','queue-live-'))
  const files=path.join(dir,'private')
  fs.mkdirSync(files)
@@ -14,16 +15,36 @@ async function run(){
  if(guides){
   // Exercise the real HTTPS approval UI without capturing or controlling the user's desktop.
   const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
-  fs.writeFileSync(path.join(dir,'desktop.ps1'),`while($line=[Console]::ReadLine()){
+  fs.writeFileSync(path.join(dir,'desktop.ps1'),`$clicks=0
+  while($line=[Console]::ReadLine()){
+   $a=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
+   if($a.action -eq 'inspect'){
+    $key=if($clicks -lt 2){'a'*64}else{'b'*64}
+    $target=@{id='test';app='TestApp';role='Button';inside=$true;name64='${Buffer.from('Calculate').toString('base64')}'
+     elementKey=$key;stamp="$($clicks+1)/$($a.x)/$($a.y)"}
+    [Console]::WriteLine(($target | ConvertTo-Json -Compress))
+    continue
+   }
+   if($a.action -eq 'click'){
+    $clicks++
+    Add-Content -LiteralPath "$PSScriptRoot\\clicks.txt" -Value $line -Encoding Ascii
+   }
    [Console]::WriteLine('{"id":"test","found":true,"visible":true,"image":"${png}","png":"${png}"}')
   }`)
  }
  // Same worker and handlers with isolated state, loopback only and an ephemeral port.
- const code=fs.readFileSync(path.join(__dirname,'server.js'),'utf8')
+ let code=fs.readFileSync(path.join(__dirname,'server.js'),'utf8')
   .replace("port=8843","port=0").replace("['127.0.0.1',local]","['127.0.0.1']")
   .replace('if(++listening===2)writeAccess()', "writeAccess();process.send(server.address().port)")
-  .replaceAll("'private/server.","'../server.")
-  .replaceAll("require('./","require('../../")
+ if(guides)code=code.replace("const {plan}=require('./planner')",`let moved=false
+ async function plan(task,history){
+  if(task!=='Click Calculate'||history.length)return {action:'done'}
+  const [x,y]=moved?[640,400]:[120,300]
+  moved=true
+  return {action:'click',x,y,risk:false}
+ }`)
+ else code=code.replaceAll("'private/server.","'../server.")
+ code=code.replaceAll("require('./","require('../../")
  const deadlines=process.argv.includes('--deadlines')
  const clock="let elapsed=0;const realNow=Date.now;Date.now=()=>realNow()+elapsed;process.on('message',ms=>{elapsed+=ms});\n"
  fs.writeFileSync(path.join(dir,'server.js'),deadlines?clock+code.replace('},60000).unref()', '},1000).unref()'):code)
@@ -40,6 +61,9 @@ async function run(){
   }
  }
  try{
+  // Fresh checkouts do not have a production key. Keep this test pair in the disposable folder.
+  if(guides)execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+   '-subj','/CN=localhost','-keyout','server.key','-out','server.pem'],{cwd:files,windowsHide:true,stdio:'ignore'})
   let url=await launch()
   browser=await chromium.launch({channel:'msedge',headless:true})
   const errors=[]
@@ -50,37 +74,73 @@ async function run(){
    await page.goto(url)
    await page.fill('#code',fs.readFileSync(path.join(files,'access.txt'),'utf8').trim().split(' ').pop())
    await page.click('#login button')
-   await page.waitForSelector('#openQueue').catch(async e=>{
+   await page.waitForSelector('#moreTools').catch(async e=>{
     console.log('Login error',await page.textContent('#error'),errors);throw e
    })
    return page
   }
   const p=await login(1188),mobile=await login(375)
+  async function menu(page,selector){
+   await page.click('#moreTools')
+   await page.click(selector)
+  }
   if(guides){
    const unauth=await browser.newContext({ignoreHTTPSErrors:true})
-   assert.equal((await unauth.request.post(url+'playbooks',{data:{}})).status(),401)
+   for(const route of ['playbooks','permissions','permissions/remove','log']){
+    assert.equal((await unauth.request.post(url+route,{data:{}})).status(),401)
+   }
    await unauth.close()
-   await p.click('#fold')
-   await p.uncheck('#auto')
-   await p.fill('#task','เปิดเครื่องคิดเลข')
-   await p.click('#start')
+   async function start(text){
+    await p.uncheck('#auto')
+    await p.fill('#task',text)
+    await p.click('#start')
+   }
+   async function fits(page,selector){
+    const viewport=page.viewportSize()
+    for(const width of [320,375,768,1200]){
+     await page.setViewportSize({width,height:800})
+     assert.ok(await page.locator(selector).evaluate(el=>el.scrollWidth<=el.clientWidth),selector+' at '+width)
+    }
+    await page.setViewportSize(viewport)
+   }
+   async function checkRules(page,count){
+    await page.waitForSelector('#ruleControls:enabled')
+    assert.equal(await page.locator('#ruleList button').count(),count)
+   }
+   await start('เปิดเครื่องคิดเลข')
    await mobile.waitForSelector('#approve:enabled')
+   await menu(p,'#menuRag')
+   await p.click('#newBook')
+   await p.fill('#bookTitle','ร่างคู่มือ')
+   p.once('dialog',d=>d.dismiss())
+   await p.click('#bookPending')
+   assert.equal(await p.inputValue('#bookTitle'),'ร่างคู่มือ')
+   p.once('dialog',d=>d.accept())
+   await p.click('#bookPending')
+   assert.ok(await p.isHidden('#library'))
+   assert.ok(await p.isVisible('#review'))
+   await menu(mobile,'#menuApproved')
+   await mobile.click('#reviewPending')
+   assert.ok(await mobile.isHidden('#approvals'))
+   assert.ok(await mobile.isDisabled('#allowSession'))
    assert.ok(await mobile.isChecked('#saveStep'))
    await mobile.click('#previewStep')
    await mobile.waitForFunction(()=>document.querySelector('#stepPreview').naturalWidth===1)
    await mobile.click('#approve')
-   await p.waitForSelector('#stop',{state:'hidden'})
+   await p.waitForSelector('#workResults article',{state:'attached'})
    const folder=path.join(dir,'dataset')
    const saved=()=>JSON.parse(fs.readFileSync(path.join(folder,'playbooks.json'))).playbooks
    assert.equal(saved()[0].steps[0].action,'calculator')
-   await p.click('#prefs');await p.click('#openLibrary')
+   await menu(p,'#menuRag')
+   await p.selectOption('#bookFilter','approval')
    await p.click('.bookName')
    await p.click('#bookSteps button')
    await p.waitForFunction(()=>document.querySelector('#bookSteps img').naturalWidth===1)
-   p.on('dialog',d=>d.accept())
+   p.once('dialog',d=>d.accept())
    await p.click('#bookSteps .remove')
    await p.waitForSelector('#bookSteps img',{state:'detached'})
    assert.deepEqual(fs.readdirSync(path.join(folder,'images')),[])
+   p.once('dialog',d=>d.accept())
    await p.click('#deleteBook')
    await p.waitForSelector('#bookSearch:visible')
    assert.deepEqual(saved(),[])
@@ -88,21 +148,125 @@ async function run(){
    await p.fill('#bookTitle','ทดสอบคู่มือ')
    await p.fill('#bookNote','ตรวจสอบแถบชื่อหน้าต่าง')
    await p.click('#saveBook')
+   await p.click('#testRag')
+   await p.fill('#ragTask','ทดสอบคู่มือ')
+   await p.click('#previewRag')
+   await p.locator('#ragMatches').filter({hasText:'ทดสอบคู่มือ'}).waitFor()
    await p.fill('#bookSearch','หน้าต่าง')
    await p.click('#bookRows [aria-pressed]')
    await p.waitForSelector('#bookRows [aria-pressed=false]')
    assert.equal(saved()[0].enabled,false)
+   await p.selectOption('#bookState','enabled')
+   assert.equal(await p.locator('.bookName').count(),0)
+   await p.selectOption('#bookState','disabled')
+   await p.waitForSelector('.bookName')
    await p.uncheck('#photos')
    await p.waitForSelector('#bookControls:enabled')
-   await mobile.click('#prefs');await mobile.click('#openLibrary')
+   await p.click('#closeLibrary')
+   await menu(mobile,'#prefs')
+   await mobile.click('#openLibrary')
    await mobile.waitForSelector('.bookName')
    assert.ok(!await mobile.isChecked('#photos'))
-   for(const width of [320,375,768,1200]){
-    await mobile.setViewportSize({width,height:800})
-    assert.ok(await mobile.locator('#library').evaluate(el=>el.scrollWidth<=el.clientWidth))
-   }
+   await fits(mobile,'#library')
+   await mobile.click('#closeLibrary')
+   await mobile.click('#closePrefs')
+   console.log('PASS isolated HTTPS login, mobile review, PNG deletion, RAG preview, filtering and shared settings')
+
+   await start('เปิดเครื่องคิดเลข')
+   await p.click('#allowSession')
+   await p.waitForSelector('#workResults article:nth-child(2)',{state:'attached'})
+   await start('เปิดเครื่องคิดเลข') // Reuse the rule, counted once in the approval history.
+   await p.waitForSelector('#workResults article:nth-child(3)',{state:'attached'})
+   await start('open calculator')
+   await p.click('#denyAlways')
+   await p.waitForSelector('#workResults article:nth-child(4)',{state:'attached'})
+   const rules=()=>JSON.parse(fs.readFileSync(path.join(files,'permissions.json')))
+   assert.deepEqual(rules().map(r=>r.effect),['allow','deny'])
+   await menu(p,'#menuApproved')
+   await checkRules(p,2)
+   await p.selectOption('#ruleEffect','allow')
+   await p.selectOption('#ruleScope','session')
+   await p.fill('#ruleSearch','absent')
+   await checkRules(p,0)
+   await p.fill('#ruleSearch','calculator')
+   await checkRules(p,1)
+   await p.selectOption('#ruleScope','always')
+   await checkRules(p,0)
+   await p.selectOption('#ruleEffect','deny')
+   await checkRules(p,1)
+   await fits(p,'#approvals')
+
+   // Both browsers can see permanent denials. Only the submitting login sees its session grant.
+   await menu(mobile,'#prefs')
+   await mobile.click('#rulePrefs')
+   await checkRules(mobile,1)
+   mobile.once('dialog',d=>d.dismiss())
+   await mobile.click('#ruleList button')
+   await checkRules(mobile,1)
+   assert.equal(rules().length,2)
+   mobile.once('dialog',d=>d.accept())
+   await mobile.click('#ruleList button')
+   await checkRules(mobile,0)
+   assert.deepEqual(rules().map(r=>r.effect),['allow'])
+   await p.click('#ruleReload')
+   await checkRules(p,0)
+   await p.selectOption('#ruleScope','session')
+   await p.selectOption('#ruleEffect','allow')
+   p.once('dialog',d=>d.accept())
+   await p.click('#ruleList button')
+   await checkRules(p,0)
+   assert.deepEqual(rules(),[])
+   await p.click('#closeApprovals')
+   await p.click('#sideRag')
+   await p.fill('#bookSearch','calculator')
+   await p.waitForSelector('.bookName')
+   assert.equal(await p.locator('.bookName').count(),1)
+   await p.click('#closeLibrary')
+   await p.route('**/permissions',r=>r.fulfill({status:503,json:{}}),{times:1})
+   await p.click('#sideApproved')
+   await p.waitForSelector('#ruleError:not(:empty)')
+   assert.ok(await p.isDisabled('#ruleSearch'))
+   assert.equal(await p.textContent('#ruleList'),'')
+   await p.press('#ruleReload','Enter')
+   await checkRules(p,0)
+   await p.press('#ruleHistory','Enter')
+   await p.locator('#approvalEvents').filter({hasText:'calculator'}).waitFor()
+   assert.ok(await p.locator('#ruleHistory:focus').count())
+   assert.equal(await p.locator('#approvalEvents article').count(),4)
+   await p.click('#approvedBooks')
+   await p.waitForSelector('.bookName')
+   assert.equal(await p.inputValue('#bookFilter'),'approval')
+   assert.equal(await p.locator('.bookName').count(),1)
+   await p.keyboard.press('Escape')
+   await p.waitForSelector('#library',{state:'hidden'})
+   assert.ok(await p.isVisible('#approvals'))
+   await p.keyboard.press('Escape')
+   await p.waitForSelector('#approvals',{state:'hidden'})
+   assert.ok(await p.locator('#sideApproved:focus').count())
+   console.log('PASS approval history, rule filters, login isolation, revocation, learned guides and responsive dialogs')
+
+   await start('Click Calculate')
+   await p.waitForSelector('#allowSession:enabled')
+   assert.match(await p.textContent('#permissionHint'),/ย้ายตำแหน่ง/)
+   await p.click('#allowSession')
+   await p.waitForSelector('#workResults article:nth-child(5)',{state:'attached'})
+   await menu(p,'#menuApproved')
+   await checkRules(p,1)
+   assert.match(await p.textContent('#ruleList'),/ตามปุ่ม/)
+   await p.click('#closeApprovals')
+   await start('Click Calculate') // Same button at its new location, no second approval.
+   await p.waitForSelector('#workResults article:nth-child(6)',{state:'attached'})
+   await start('Click Calculate') // Different button at that location, same name.
+   await p.waitForSelector('#approve:enabled')
+   await p.click('#stop')
+   await p.waitForSelector('#review',{state:'hidden'})
+   const clicks=fs.readFileSync(path.join(dir,'clicks.txt'),'ascii').trim().split(/\r?\n/)
+    .map(line=>JSON.parse(Buffer.from(line,'base64').toString()))
+   assert.deepEqual(clicks.map(({x,y,stamp,elementKey})=>[x,y,stamp,elementKey]),[
+    [120,300,'1/120/300','a'.repeat(64)],[640,400,'2/640/400','a'.repeat(64)]
+   ])
    assert.deepEqual(errors,[])
-   console.log('PASS isolated HTTPS login, mobile approval, PNG preview, deletion, shared settings and responsive library')
+   console.log('PASS moved button reuse with fresh click target and new approval for a different button')
    return
   }
   const add=async text=>{
@@ -385,12 +549,11 @@ async function run(){
   await p.click('#openQueue')
   console.log('PASS manual takeover and return')
   const removeRule=async()=>{
-   await p.click('#prefs')
-   await p.click('#rulePrefs summary')
+   await menu(p,'#menuApproved')
    p.once('dialog',d=>d.accept())
    await p.click('#ruleList button')
    await p.waitForSelector('#ruleList button',{state:'detached'})
-   await p.click('#closePrefs')
+   await p.click('#closeApprovals')
   }
   await add('เปิดเครื่องคิดเลข')
   await p.click('#allowAlways:enabled')

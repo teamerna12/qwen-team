@@ -96,42 +96,64 @@ label.mode{cursor:pointer;display:flex;align-items:center;gap:8px;font-size:14px
 #decisions button{white-space:normal;height:auto;min-height:40px;padding:6px;font-size:14px}
 #decisions [data-mode^=deny]{border-color:#e28f99;background:#fff2f3;color:#b11e32}
 #dock.light #decisions [data-mode^=deny]{color:#932e20}
-#permissionHint,#approvalHint,#ruleList{font-size:13px;overflow-wrap:anywhere}
-#ruleList .row{border-top:1px solid var(--line);padding:9px 0}
-#ruleList button{flex:none}
-#rulePrefs summary{cursor:pointer;color:var(--accent)}
-#rulePrefs p{font-size:13px;color:var(--muted)}
-#openLibrary{width:100%;justify-content:space-between;margin-top:16px;color:var(--accent)}
-#library{width:min(690px,calc(100% - 20px));max-height:92dvh;border-radius:20px;color:inherit;padding:0;overflow:auto;overflow-wrap:anywhere;background:#fff}
-#library::backdrop{background:#17253666}
-#library h2{margin:0;font-size:19px}
-#library .row{flex-wrap:wrap;gap:8px}
-#library .libraryBar{position:sticky;top:0;padding:12px 20px;background:#fff;z-index:1;border-bottom:1px solid var(--line)}
-#library fieldset{padding:0 20px 18px;min-width:0;border:0;margin:0}
-#library fieldset:disabled{opacity:.65}
-#library button{font-size:14px}
+#permissionHint,#approvalHint{font-size:13px;overflow-wrap:anywhere}
+#openLibrary,#rulePrefs{width:100%;justify-content:space-between;margin-top:10px;color:var(--accent);white-space:normal;height:auto;min-height:40px;text-align:left}
+.manager{--gutter:20px;width:min(690px,calc(100% - 20px));max-height:92dvh;border-radius:20px;color:inherit;padding:0;overflow:auto;scroll-padding-top:74px;overflow-wrap:anywhere;background:#fff}
+.manager:has(.pending:not([hidden])){scroll-padding-top:130px}
+.manager::backdrop{background:#17253666}
+.manager h2{margin:0;font-size:19px}
+.manager .row{flex-wrap:wrap;gap:8px}
+.manager .managerBar{position:sticky;top:0;padding:12px var(--gutter);background:#fff;z-index:1;border-bottom:1px solid var(--line)}
+.manager fieldset{padding:0 var(--gutter) 18px;min-width:0;border:0;margin:0}
+.manager fieldset:disabled{opacity:.65}
+.manager button{font-size:14px}
+.manager input:not([type=checkbox]),.manager textarea,.manager select{background:#fff;color:inherit;border:1px solid #7c8b9b;border-radius:10px;padding:9px;font:inherit;min-width:0}
+.manager input[type=search]{flex:1 1 200px}
+.manager select{max-width:100%}
+.manager .tools{margin:14px 0}
+.manager .pending{width:100%;justify-content:space-between;white-space:normal;text-align:left;height:auto;min-height:40px;background:#fff4dc;color:#754400;border:1px solid #dbb367}
+.manager .pending:hover{background:#ffe7b3}
+.manager .remove,#bookError,#ruleError{color:#b11e32}
+#ruleError:not(:empty){margin:10px 0}
+#approvals .switcher{gap:0;margin:10px var(--gutter) 0;border-bottom:1px solid var(--line)}
+#approvals .switcher [aria-pressed]{height:48px;border-radius:0;border-bottom:3px solid transparent}
+#approvals .switcher [aria-pressed=true]{border-color:var(--accent);color:var(--accent);font-weight:600}
+#ruleReload{margin-left:auto;height:36px}
+#approvals article{border-top:1px solid var(--line);padding:12px 0}
+#approvals article div{flex:1;min-width:0}
+#approvals article small{display:block;margin-top:4px}
+#approvals .allow,#approvedBooks,#ruleStatus,#testRag{color:var(--accent)}
+#approvals .deny{color:#a51f32}
+#approvedBooks{margin-top:14px;white-space:normal;height:auto;min-height:40px}
+#testRag{margin-top:12px;cursor:pointer;padding:6px 0}
+#ragCheck .row{margin:8px 0}
+#ragMatches{font-size:14px;white-space:pre-line}
+#ragMatches article{margin:10px 0;padding-left:12px;border-left:3px solid var(--line)}
 #library .options{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;margin:12px 0 6px}
 #library .options label,#learnStep{display:flex;align-items:center;gap:7px;font-size:14px;min-height:34px;cursor:pointer}
 #library input[type=checkbox],#learnStep input{accent-color:var(--accent);width:18px;height:18px;flex:none;margin:0}
 #library label:has(:disabled){color:var(--muted)}
-#library input:not([type=checkbox]),#library textarea,#library select{background:#fff;color:inherit;border:1px solid var(--line);border-radius:10px;padding:9px;font:inherit;min-width:0}
-#library input[type=search]{flex:1 1 180px}
-#library select{max-width:100%}
 #library input[type=text],#library textarea{display:block;width:100%;margin:5px 0 14px}
 #library textarea{resize:vertical;max-height:40dvh}
-#library .tools{margin:14px 0}
 #bookRows article{border-top:1px solid var(--line);padding:9px 0}
 #bookRows .bookName{flex:1 1 170px;display:block;text-align:left;white-space:normal;font-size:15px;padding:5px;height:auto;overflow-wrap:anywhere}
 #bookRows small{display:block;margin-top:4px}
 #library .enabled,#bookStatus{color:var(--accent)}
-#library .remove,#bookError{color:#b11e32}
 #bookError:not(:empty),#bookStatus:not(:empty){padding:10px 20px 0}
 #bookSteps article{border-top:1px solid var(--line);padding:12px 0}
 #bookSteps img{display:block;width:100%;margin:8px 0}
 #stepPreview{width:100%;max-height:36dvh;object-fit:contain}
 #retryBooks{margin:8px 20px}
 #previewStep{height:30px;padding:0 8px;font-size:13px}
-@media(max-width:520px){#library fieldset,#library .libraryBar{padding-inline:13px}#library .options{grid-template-columns:1fr}#library button{padding-inline:9px}}
+@media(max-width:520px){
+ .manager{--gutter:13px}
+ .manager h2{font-size:17px}
+ .manager .filters input{flex-basis:100%}
+ .manager .filters select{flex:1}
+ .manager button{padding-inline:9px}
+ #library .options{grid-template-columns:1fr}
+ #approvals .switcher button{padding-inline:5px}
+}
 @media(max-width:530px){#decisions{grid-template-columns:1fr 1fr}#decisions [data-mode^=allow],#approve{grid-column:1}#decisions [data-mode^=deny]{grid-column:2}#denyJob{grid-row:1}#denySession{grid-row:2}#denyAlways{grid-row:3}#review #action{max-height:16dvh}}
 #chats{width:min(520px,calc(100% - 20px));max-height:88dvh;color:inherit;border-radius:20px;padding:0;overflow:auto}
 #chats::backdrop{background:#17253666}
@@ -360,7 +382,7 @@ button:disabled{opacity:1;cursor:not-allowed;background:#eef1f4;color:#5c6875;bo
 select,input,textarea{accent-color:var(--accent)}
 select:focus-visible,summary:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 input::placeholder,textarea::placeholder{color:#576575;opacity:1}
-#login input,#loginDuration,#settings select,#settings #repo,#taskSearch,#workDialog select,#workDialog textarea,#library :is(input,textarea,select){border-color:#7c8b9b}
+#login input,#loginDuration,#settings select,#settings #repo,#taskSearch,#workDialog select,#workDialog textarea{border-color:#7c8b9b}
 #login{border-radius:20px}
 #login input,#loginDuration{background:#fff}
 #empty strong{font-size:20px}
@@ -394,7 +416,7 @@ input::placeholder,textarea::placeholder{color:#576575;opacity:1}
 #dock.light #reason{color:#754400}
 #dock.light #decisions [data-mode^=deny]{color:#a11d2e}
 #workspace>#dock.light .modeHelp{color:var(--muted)}
-#drawer,#settings,#workDialog,#library,#chats{color:var(--text)}
+#drawer,#settings,#workDialog,.manager,#chats{color:var(--text)}
 #workDialog #queueStop:hover{background:#ffdee2}
 #chatBody .selected{border-color:#9ca5d6}
 #taskList .viewSession{border-color:#9ca5d6}
@@ -414,6 +436,8 @@ input::placeholder,textarea::placeholder{color:#576575;opacity:1}
 <symbol id="shrink" viewBox="0 0 24 24"><path d="M9 3v6H3m18 0h-6V3m0 18v-6h6M3 15h6v6"/></symbol>
 <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></symbol>
 <symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l13-8z"/></symbol>
+<symbol id="bookIcon" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></symbol>
+<symbol id="shieldIcon" viewBox="0 0 24 24"><path d="M12 2 3.5 5v5q0 8 8.5 12 8.5-4 8.5-12V5zM8 12l3 3 5-6"/></symbol>
 </defs></svg>
 <div id="gate"><form id="login">
 <div class="brand"><svg><use href="#logo"/></svg>Qwen <span>Computer Use</span></div>
@@ -435,6 +459,8 @@ input::placeholder,textarea::placeholder{color:#576575;opacity:1}
 <button id="moreTools" popovertarget="deskTools" title="เครื่องมือเพิ่มเติม" aria-label="เมนูเครื่องมือเพิ่มเติม"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>เมนู</span></button>
 <div id="deskTools" popover class="glass" role="group" aria-label="เครื่องมือเพิ่มเติม">
 <button id="history" title="ผลลัพธ์และประวัติ" aria-label="ผลลัพธ์และประวัติ"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2-5.6L3 9m0-6v6h6m3-2v5l3 2"/></svg></button>
+<button id="menuRag" aria-label="จัดการ RAG" aria-haspopup="dialog" aria-controls="library"><svg aria-hidden="true"><use href="#bookIcon"/></svg></button>
+<button id="menuApproved" aria-label="จัดการ Approved" aria-haspopup="dialog" aria-controls="approvals"><svg aria-hidden="true"><use href="#shieldIcon"/></svg></button>
 <button id="full"  title="เต็มจอ" aria-label="เต็มจอ"><svg><use href="#expand"/></svg></button>
 <button id="prefs"  title="ตั้งค่า" aria-label="ตั้งค่า"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><path d="M10 2h4l.7 2.6 2 .9 2.4-1.2 2.1 3.5-2 2v4.4l2 2-2.1 3.5-2.4-1.2-2 .9L14 22h-4l-.7-2.6-2-.9-2.4 1.2-2.1-3.5 2-2V9.8l-2-2 2.1-3.5 2.4 1.2 2-.9z"/></svg></button>
 <button id="exit" title="ตัดการเชื่อมต่อ" aria-label="ตัดการเชื่อมต่อ"><svg viewBox="0 0 24 24"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></svg></button>
@@ -445,6 +471,8 @@ input::placeholder,textarea::placeholder{color:#576575;opacity:1}
 <button id="sideNew" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg>เซสชันใหม่</button>
 <button id="sessionsButton" aria-haspopup="dialog"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v13H9l-5 4v-4H3zM8 9h8M8 13h4"/></svg>เซสชันทั้งหมด</button>
 <button id="openQueue" aria-haspopup="dialog"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/></svg>คิวงาน<span id="sideCount">0</span></button>
+<button id="sideRag" aria-haspopup="dialog" aria-controls="library"><svg aria-hidden="true"><use href="#bookIcon"/></svg>จัดการ RAG</button>
+<button id="sideApproved" aria-haspopup="dialog" aria-controls="approvals"><svg aria-hidden="true"><use href="#shieldIcon"/></svg>จัดการ Approved</button>
 <h2>เซสชันของคุณ</h2>
 <div id="sideList"></div>
 </nav>
@@ -474,8 +502,35 @@ input::placeholder,textarea::placeholder{color:#576575;opacity:1}
 <section><h3>ผลลัพธ์ในเซสชันนี้</h3><div id="workResults"></div></section>
 <small>แสดง 30 ผลลัพธ์ล่าสุด ดูประวัติทั้งหมดได้ที่ “เซสชัน” ระบบเก็บแชตและความจำแยกไฟล์จนกว่าจะลบเซสชัน ทุกเครื่องที่เข้าสู่ระบบนี้สามารถเปิด ใช้งานต่อ และลบแชตร่วมกันได้</small>
 </dialog>
-<dialog id="library" class="glass" aria-labelledby="libraryTitle">
-<div class="row between libraryBar"><h2 id="libraryTitle">คลังคู่มือและความจำ</h2><button id="closeLibrary" class="plain icon" aria-label="ปิดคลังคู่มือ"><svg><use href="#x"/></svg></button></div>
+<dialog id="approvals" class="glass manager" aria-labelledby="approvalsTitle">
+<div class="row between managerBar">
+<h2 id="approvalsTitle">Approved · จัดการสิทธิ์</h2><button id="closeApprovals" class="plain icon" aria-label="ปิดหน้าจัดการสิทธิ์"><svg><use href="#x"/></svg></button>
+<button id="reviewPending" class="pending" hidden></button>
+</div>
+<div class="row switcher">
+<button class="plain" id="savedRules" aria-pressed="true" aria-controls="ruleList">สิทธิ์ที่จำไว้</button>
+<button class="plain" id="ruleHistory" aria-pressed="false" aria-controls="approvalEvents">ประวัติการอนุมัติ</button>
+<button id="ruleReload">โหลดใหม่</button>
+</div>
+<fieldset id="ruleControls">
+<p id="ruleHint" class="dim"></p>
+<div class="row filters">
+<input id="ruleSearch" type="search" placeholder="ค้นหาคำสั่งหรือแอป…" aria-label="ค้นหาสิทธิ์หรือประวัติ" autocomplete="off">
+<select id="ruleEffect" aria-label="ผลการอนุมัติ"><option value="">ทุกประเภท</option><option value="allow">อนุมัติ</option><option value="deny">ปฏิเสธ</option></select>
+<select id="ruleScope" aria-label="ขอบเขตสิทธิ์"><option value="">ทุกขอบเขต</option><option value="session">เซสชันนี้</option><option value="always">ถาวร</option></select>
+</div>
+<p id="ruleStatus" class="dim" role="status"></p>
+<div id="ruleError" role="alert"></div>
+<div id="ruleList"></div>
+<div id="approvalEvents" hidden></div>
+<button id="approvedBooks" aria-haspopup="dialog" aria-controls="library"><svg aria-hidden="true"><use href="#bookIcon"/></svg>ดูคู่มือ RAG จากการอนุมัติ</button>
+</fieldset>
+</dialog>
+<dialog id="library" class="glass manager" aria-labelledby="libraryTitle">
+<div class="row between managerBar">
+<h2 id="libraryTitle">RAG · คลังคู่มือและความจำ</h2><button id="closeLibrary" class="plain icon" aria-label="ปิดคลังคู่มือ"><svg><use href="#x"/></svg></button>
+<button id="bookPending" class="pending" hidden></button>
+</div>
 <div id="bookStatus" role="status"></div><div id="bookError" role="alert"></div>
 <button id="retryBooks" hidden>โหลดใหม่</button>
 <fieldset id="bookControls">
@@ -487,8 +542,18 @@ input::placeholder,textarea::placeholder{color:#576575;opacity:1}
 <label><input type="checkbox" id="visual">ให้ AI ดูภาพตัวอย่างด้วย</label>
 </div>
 <div class="dim">ใช้ร่วมกันทุกเซสชันบนเครื่องนี้ ผู้ที่เข้าสู่ระบบดูและแก้ไขได้ ภาพอาจมีข้อมูลส่วนตัว ปิดการเก็บภาพหรือยกเลิกที่ขั้นอนุมัติได้ การปิดจะเก็บข้อมูลเดิมไว้</div>
+<details id="ragCheck">
+<summary id="testRag">ทดสอบการค้นคืน RAG</summary>
+<small>ดูคู่มือที่ตรงกับคำสั่งในขั้นแรกจากทั้งคลัง โดยไม่เริ่มงานหรือเรียกโมเดล</small>
+<form class="row" id="ragForm">
+<input id="ragTask" type="search" aria-label="คำสั่งทดสอบ RAG" maxlength="2000" required autocomplete="off" placeholder="ลองพิมพ์คำสั่งโดยไม่ใส่ข้อมูลลับ…">
+<button id="previewRag">ทดสอบ</button>
+</form>
+<div id="ragMatches" role="status"></div>
+</details>
 <div class="row tools"><button id="newBook" class="primary">＋ เพิ่มคู่มือ</button><button id="importAtraq" title="นำเข้าเฉพาะหน้าจอที่รองรับจาก C:\ATRAQ">นำเข้า ATRAQ</button><button id="exportBooks">ส่งออก JSON</button><button id="reloadBooks">โหลดใหม่</button></div>
-<div class="row"><input id="bookSearch" type="search" placeholder="ค้นหาชื่อหรือเนื้อหา…" aria-label="ค้นหาคู่มือ"><select id="bookFilter" aria-label="แหล่งที่มา"><option value="">ทุกแหล่ง</option><option value="approval">จากการอนุมัติ</option><option value="atraq">ATRAQ</option><option value="manual">เพิ่มเอง</option></select></div>
+<div class="row filters"><input id="bookSearch" type="search" placeholder="ค้นหาชื่อ เนื้อหา หรือขั้นตอน…" aria-label="ค้นหาคู่มือ"><select id="bookFilter" aria-label="แหล่งที่มา"><option value="">ทุกแหล่ง</option><option value="approval">จากการอนุมัติ</option><option value="atraq">ATRAQ</option><option value="manual">เพิ่มเอง</option></select>
+<select id="bookState" aria-label="สถานะคู่มือ"><option value="">ทุกสถานะ</option><option value="enabled">ใช้งานอยู่</option><option value="disabled">ปิดอยู่</option></select></div>
 <p id="bookCount" class="dim" role="status"></p><div id="bookRows"></div>
 </section>
 <section id="bookDetail" hidden>
@@ -501,10 +566,8 @@ input::placeholder,textarea::placeholder{color:#576575;opacity:1}
 </fieldset></dialog>
 <dialog id="settings" class="glass" aria-labelledby="settingsTitle">
 <div class="row between"><h2 id="settingsTitle">ตั้งค่า</h2><button id="closePrefs" class="plain icon" aria-label="ปิดการตั้งค่า"><svg><use href="#x"/></svg></button></div>
-<details id="rulePrefs"><summary>จัดการสิทธิ์ที่จำไว้</summary>
-<p>กฎถาวรใช้ร่วมกันบนเครื่องนี้ กฎของเซสชันสิ้นสุดเมื่อออกจากระบบหรือเซสชันหมดอายุ การลบกฎมีผลกับขั้นตอนถัดไป</p>
-<div id="ruleList" role="status"></div></details>
-<button id="openLibrary" aria-haspopup="dialog">คลังคู่มือและความจำ <span aria-hidden="true">›</span></button>
+<button id="openLibrary" aria-haspopup="dialog" aria-controls="library">RAG · คลังคู่มือและความจำ <span aria-hidden="true">›</span></button>
+<button id="rulePrefs" aria-haspopup="dialog" aria-controls="approvals">Approved · จัดการสิทธิ์ที่จำไว้ <span aria-hidden="true">›</span></button>
 <p class="dim" role="status" id="libraryUnavailable" hidden>โหลดคลังไม่ได้ หากเพิ่งอัปเดต ให้รีสตาร์ตบริการ Computer Use เมื่อไม่มีงานค้าง แล้วรีเฟรชหน้านี้</p><hr>
 <section id="models">
 <label>โมเดล Computer Use บนเครื่อง<select id="model" disabled></select></label>
@@ -557,7 +620,7 @@ input::placeholder,textarea::placeholder{color:#576575;opacity:1}
 <small class="modeHelp" id="autoHelp" aria-live="polite"></small>
 <small id="sendHint">Enter ส่ง · Shift + Enter ขึ้นบรรทัดใหม่ · Esc พับช่องคำสั่ง</small>
 </div></form>
-<div id="review" hidden><div id="reason"></div><pre id="action"></pre>
+<div id="review" hidden><div id="reason" tabindex="-1"></div><pre id="action"></pre>
 <div id="approvalHint" role="status"></div>
 <div class="row" id="stepOptions" hidden><label id="learnStep"><input type="checkbox" id="saveStep"><span id="saveStepLabel"></span></label><button id="previewStep">ดูรูป</button></div>
 <img id="stepPreview" hidden alt="ภาพที่ AI ใช้วางแผนและจะเก็บเมื่ออนุมัติ">
