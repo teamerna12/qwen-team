@@ -35,3 +35,5 @@ STOP
 gateway.key
 auth.json
 token.json
+
+.qwen-team-recent.queue.sqlite3*

@@ -14,6 +14,7 @@ import argparse
 import ctypes
 import fnmatch
 import glob
+import io
 import json
 import os
 import re
@@ -29,8 +30,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path, PurePosixPath
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
+
+from qwen_public_repo import PUBLIC_REPO_SCHEMA
 
 DEFAULT_BASE_URL = (os.getenv("QWEN_BASE_URL") or os.getenv("QWEN4_BASE_URL") or "http://127.0.0.1:8080/v1").rstrip("/")
 DEFAULT_MODEL = os.getenv("QWEN_MODEL") or os.getenv("QWEN4_MODEL") or "Qwen4-35B-A3B"
@@ -138,9 +143,10 @@ RULES:
 2. Only modify files needed for the task (and strictly stay within Allowed Files if listed).
 3. Never create or edit .env files, credentials, or .git internals, and never run git commit/push/reset.
 4. Use `Edit` for surgical changes and `Write` for new files or full rewrites.
-5. Run the validation command (or relevant syntax/test checks) after editing and fix any failures.
-6. Never ask the user questions. Decide sensibly from the codebase and instructions.
-7. When finished, call `done` with a concise, factual summary (files changed, checks run, results).
+5. Keep tool calls small: one focused edit at a time. Split long new files into a minimal valid skeleton followed by small Edit calls; never send a large file in one tool call.
+6. Run the validation command (or relevant syntax/test checks) after editing and fix any failures.
+7. Never ask the user questions. Decide sensibly from the codebase and instructions.
+8. When finished, call `done` with a concise, factual summary (files changed, checks run, results).
 """
 
 COMPACTION_CHAR_THRESHOLD = 140_000
@@ -288,6 +294,27 @@ def _is_local_url(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+_MODEL_TRACE_PATH: ContextVar[Path | None] = ContextVar("model_trace_path", default=None)
+
+
+def active_model_http_trace() -> Path | None:
+    return _MODEL_TRACE_PATH.get()
+
+
+@contextmanager
+def model_http_trace(path: Path):
+    """Opt in to raw loopback model traffic for the current run only."""
+    if not path.is_absolute() or not path.parent.is_dir():
+        raise ValueError("Provide an absolute trace path in an existing private directory.")
+    with path.open("x", encoding="utf-8"):
+        pass
+    token = _MODEL_TRACE_PATH.set(path)
+    try:
+        yield
+    finally:
+        _MODEL_TRACE_PATH.reset(token)
+
+
 def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 10) -> dict[str, Any]:
     data = None
     headers = {"Accept": "application/json"}
@@ -295,12 +322,50 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 1
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
     req = urllib.request.Request(url, data=data, headers=headers)
-    if _is_local_url(url):
+    local = _is_local_url(url)
+    target = urllib.parse.urlparse(url)
+    trace = _MODEL_TRACE_PATH.get() if (
+        local and payload is not None and target.path.endswith("/chat/completions")
+    ) else None
+    if local:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        open_request = opener.open
+    else:
+        open_request = urllib.request.urlopen
+    request_id = uuid.uuid4().hex if trace else ""
+    started = time.monotonic()
+
+    def record(event: str, **fields: Any) -> None:
+        if trace is None:
+            return
+        row = {"event": event, "request_id": request_id, "unix_time": time.time(),
+               "elapsed_ms": round((time.monotonic() - started) * 1000), **fields}
+        with trace.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    record("request", path=target.path, timeout_seconds=timeout, payload=payload)
+    try:
+        with open_request(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            if trace is not None:
+                record("response", status=resp.status, body=body)
+    except urllib.error.HTTPError as exc:
+        if trace is not None:
+            try:
+                raw = exc.read()
+            except (OSError, AttributeError):
+                raw = b""
+            finally:
+                exc.close()
+            record("http_error", status=exc.code, body=raw.decode("utf-8", errors="replace"))
+            # Tracing must not consume the error body before callers classify it.
+            raise urllib.error.HTTPError(exc.url, exc.code, exc.reason, exc.headers,
+                                         io.BytesIO(raw)) from exc
+        raise
+    except OSError as exc:
+        record("transport_error", error_type=type(exc).__name__)
+        raise
+    return json.loads(body)
 
 
 def get_llama_swap_running_models(base_url: str = DEFAULT_BASE_URL, timeout: int = 2) -> list[str] | None:
@@ -558,6 +623,18 @@ def _sampling_params(reasoning_effort: str) -> dict[str, Any]:
     }
 
 
+_CONTEXT_ROLE = ContextVar("qwen_context_role", default=None)
+
+
+@contextmanager
+def context_role(role, audit_hook=None):
+    token = _CONTEXT_ROLE.set((role, audit_hook, {}))
+    try:
+        yield
+    finally:
+        _CONTEXT_ROLE.reset(token)
+
+
 def _call_chat(
     messages: list[dict[str, Any]],
     base_url: str = DEFAULT_BASE_URL,
@@ -582,15 +659,51 @@ def _call_chat(
     if response_format is not None:
         payload["response_format"] = response_format
 
+    import qwen_context
+    budget_context = _CONTEXT_ROLE.get()
+    if budget_context:
+        role, audit, slots = budget_context
+        local = _is_local_url(base_url)
+        root = _server_root(base_url)
+        key = (root, model)
+        if local and key not in slots:
+            slots[key] = qwen_context.locate_running_slot(root, model, _http_json)
+        metrics = qwen_context.prompt_guard(payload, root, role, local, _http_json, slots.get(key))
+        if not metrics["fits"] and tools:
+            for keep in (4, 2, 0):
+                if _compact_tool_messages(messages, keep_recent=keep):
+                    metrics = qwen_context.prompt_guard(payload, root, role, local, _http_json, slots.get(key))
+                    if metrics["fits"]:
+                        break
+        if audit:
+            audit({**metrics, "model": model})
+        if not metrics["fits"]:
+            raise qwen_context.ContextBudgetError(
+                f"{role} prompt exceeds its input budget ({metrics['input_count']} / "
+                f"{metrics['input_budget']}, {metrics['count_source']}); split the task or narrow its files."
+            )
+
     url = f"{base_url.rstrip('/')}/chat/completions"
     t0 = time.time()
+    def request():
+        result = _http_json(url, payload=payload, timeout=timeout)
+        if budget_context and audit:
+            usage = result.get("usage") or {}
+            timings = result.get("timings") or {}
+            audit({"action": "context_runtime_usage", "role": role, "model": model,
+                   "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens"),
+                   "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+                   "prefill_ms": timings.get("prompt_ms"), "generation_ms": timings.get("predicted_ms"),
+                   "elapsed_ms": round((time.time() - t0) * 1000)})
+        return result
+
     try:
-        return _http_json(url, payload=payload, timeout=timeout)
+        return request()
     except urllib.error.HTTPError as exc:
         elapsed = time.time() - t0
         if exc.code in (502, 503) and elapsed < 15.0:
             time.sleep(3.0)
-            return _http_json(url, payload=payload, timeout=timeout)
+            return request()
         raise
     except urllib.error.URLError as exc:
         elapsed = time.time() - t0
@@ -598,7 +711,7 @@ def _call_chat(
         is_timeout = isinstance(reason, (TimeoutError, socket.timeout))
         if not is_timeout and elapsed < 15.0:
             time.sleep(3.0)
-            return _http_json(url, payload=payload, timeout=timeout)
+            return request()
         raise
 
 
@@ -622,6 +735,56 @@ def _resolve_in_workspace(raw_path: str, workspace: Path) -> Path:
     if _is_blocked_path(resolved):
         raise ValueError(f"Access to protected path '{resolved}' is blocked.")
     return resolved
+
+
+def _exact_workspace_file(raw: str, workspace: Path) -> tuple[str, Path]:
+    if not isinstance(raw, str) or not raw or len(raw) > 240 or raw.strip() != raw:
+        raise ValueError("Expected a short exact workspace-relative file path.")
+    rel = raw.replace(chr(92), "/")
+    parts = rel.split("/")
+    if (
+        any(not part or part in {".", ".."} or part.rstrip(" .") != part for part in parts)
+        or re.search(r'[<>:"|?*\[\]\x00-\x1f\x7f]', rel)
+        or any(PureWindowsPath(part).is_reserved() or part.casefold() == ".qwen-team" for part in parts)
+    ):
+        raise ValueError("Use exact relative file paths, not aliases, globs, or parent paths.")
+    path = _resolve_in_workspace(rel, workspace)
+    lexical = workspace.joinpath(*parts)
+    if path != lexical or path.is_dir():
+        raise ValueError("Use a real file path inside the workspace, not a directory or link.")
+    return rel, path
+
+
+def _conventional_test_file(rel: str) -> bool:
+    parts = rel.casefold().split("/")
+    if any(part in {"test", "tests", "__tests__", "spec", "specs", "testdata", "__mocks__", "fixtures", "snapshots", "__snapshots__", "e2e"} for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    return (
+        name == "conftest.py"
+        or name.startswith("test_")
+        or bool(re.search(r'(?:_test\.|\.(?:test|spec)\.|(?:tests?|spec)\.(?:java|kt|cs|rb|php|swift|scala)$|\.snap$)', name))
+    )
+
+
+def _parse_scope_request(args: dict[str, Any], workspace: Path) -> dict[str, Any]:
+    if set(args) != {"paths", "reason"}:
+        raise ValueError("Provide only paths and reason for scope expansion.")
+    paths, reason = args["paths"], args["reason"]
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 12:
+        raise ValueError("Provide between one and twelve exact intended file paths.")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+        raise ValueError("Give a specific, short reason of at most 500 characters.")
+    if any(ord(char) < 32 or ord(char) == 127 for char in reason):
+        raise ValueError("Give the reason on a single line.")
+    names = []
+    seen = set()
+    for raw in paths:
+        rel, path = _exact_workspace_file(raw, workspace)
+        if path not in seen:
+            names.append(rel)
+            seen.add(path)
+    return {"paths": names, "reason": reason.strip()}
 
 
 def _normalize_allowed(allowed_files: list[str] | None, workspace: Path) -> set[Path] | None:
@@ -785,6 +948,13 @@ def _parse_direct_argv(
     if not Path(exe).is_absolute():
         search_path = (extra_env or {}).get("PATH") or os.environ.get("PATH")
         resolved = shutil.which(exe, path=search_path)
+        if os.name == "nt" and _normalize_exe_token(exe) == "python":
+            # Windows Store execution aliases can appear on PATH without an interpreter.
+            if not resolved or "windowsapps" in str(resolved).lower():
+                interpreter = Path(sys.executable).resolve() if sys.executable else None
+                if not interpreter or not interpreter.is_file() or "windowsapps" in str(interpreter).lower():
+                    raise ValueError("No usable Python interpreter was found for the Windows runner.")
+                resolved = str(interpreter)
         if resolved:
             rp = Path(resolved).resolve()
             if workspace is not None:
@@ -1616,8 +1786,47 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 
+TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "FindTool",
+        "description": "Find existing local workspace tools by keyword. No network or external services.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "Tool name or intended action"}},
+            "required": ["query"],
+        },
+    },
+})
+
+NEED_SCOPE_EXPANSION_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "need_scope_expansion",
+        "description": "Stop coding and ask Planner to review exact additional files. This does not grant access.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 12},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+            },
+            "required": ["paths", "reason"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def _workspace_tool_schemas(read_only: bool, coder_scope_guard: bool) -> list[dict[str, Any]]:
+    if read_only:
+        return READONLY_TOOL_SCHEMAS
+    if coder_scope_guard:
+        return [*(item for item in TOOL_SCHEMAS if item["function"]["name"] != "RunCommand"), NEED_SCOPE_EXPANSION_SCHEMA]
+    return TOOL_SCHEMAS
+
+
 READONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
-    t for t in TOOL_SCHEMAS if t["function"]["name"] in ("Read", "ListFiles", "Grep", "done")
+    t for t in TOOL_SCHEMAS if t["function"]["name"] in ("Read", "ListFiles", "Grep", "FindTool", "done")
 ]
 
 
@@ -1634,10 +1843,21 @@ class WorkspaceToolbox:
         audit_hook: Callable[[dict[str, Any]], None] | None = None,
         command_timeout: int = 120,
         sandbox_config: dict[str, Any] | None = None,
+        public_repo_lookup: Callable[[], dict[str, Any]] | None = None,
+        coder_scope_guard: bool = False,
+        approved_test_paths: list[str] | None = None,
+        coder_test_globs: list[str] | None = None,
     ):
+        self.public_repo_lookup = public_repo_lookup
         self.workspace = workspace.resolve()
-        self.allowed_files = allowed_files
-        self.allowed_file_globs = allowed_file_globs
+        self.coder_scope_guard = coder_scope_guard and not read_only
+        self.approved_test_paths = (
+            {_exact_workspace_file(item, self.workspace)[1] for item in approved_test_paths or []}
+            if self.coder_scope_guard else set()
+        )
+        self.coder_test_globs = coder_test_globs
+        self.allowed_files = (allowed_files or set()) if self.coder_scope_guard else allowed_files
+        self.allowed_file_globs = None if self.coder_scope_guard else allowed_file_globs
         self.read_only = read_only
         self.shell_allowlist = shell_allowlist
         self.extra_blocked_patterns = extra_blocked_patterns
@@ -1659,6 +1879,20 @@ class WorkspaceToolbox:
         if rel not in self.files_changed:
             self.files_changed.append(rel)
 
+    def _resolve_write_path(self, raw: str) -> Path:
+        if not self.coder_scope_guard:
+            return _resolve_in_workspace(raw, self.workspace)
+        rel, path = _exact_workspace_file(raw, self.workspace)
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise ValueError("Coder may not modify special files or linked copies.")
+        if (
+            (_conventional_test_file(rel) or _matches_any_glob(rel.casefold(), self.coder_test_globs))
+            and path not in self.approved_test_paths
+        ):
+            self._audit({"action": "immutable_test_write_blocked", "path": rel})
+            raise ValueError("Protected test path. Ask Planner with need_scope_expansion; do not alter tests.")
+        return path
+
     def _check_write_allowed(self, path: Path) -> None:
         if self.read_only:
             raise ValueError("Write operations are disabled in read-only mode.")
@@ -1676,6 +1910,25 @@ class WorkspaceToolbox:
 
     def execute(self, name: str, args: dict[str, Any]) -> str:
         try:
+            if name == "SearchPublicGitHub":
+                if self.public_repo_lookup is None or args != {}:
+                    return "ERROR: This tool requires an approved public query and accepts no arguments."
+                return json.dumps(self.public_repo_lookup(), ensure_ascii=False)
+
+            if name == "FindTool":
+                query = str(args.get("query") or "").strip().casefold()[:160]
+                words = query.split()
+                catalog = _workspace_tool_schemas(self.read_only, self.coder_scope_guard)
+                matches = []
+                for schema in catalog:
+                    tool = schema["function"]
+                    title = tool["name"]
+                    description = tool.get("description", "")
+                    haystack = (title + " " + description).casefold()
+                    if title != "FindTool" and (not words or all(word in haystack for word in words)):
+                        matches.append((title.casefold() != query, title, description))
+                return json.dumps([{"name": name, "description": desc} for _, name, desc in sorted(matches)[:5]], ensure_ascii=False)
+
             if name == "Read":
                 p = _resolve_in_workspace(args["path"], self.workspace)
                 lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1687,7 +1940,7 @@ class WorkspaceToolbox:
                 return _truncate(header + "\n".join(numbered))
 
             if name == "Write":
-                p = _resolve_in_workspace(args["path"], self.workspace)
+                p = self._resolve_write_path(args["path"])
                 self._check_write_allowed(p)
                 p.parent.mkdir(parents=True, exist_ok=True)
                 content = args["content"]
@@ -1697,7 +1950,7 @@ class WorkspaceToolbox:
                 return f"Written {len(content)} chars to {p.relative_to(self.workspace)}"
 
             if name == "Edit":
-                p = _resolve_in_workspace(args["path"], self.workspace)
+                p = self._resolve_write_path(args["path"])
                 self._check_write_allowed(p)
                 text = p.read_text(encoding="utf-8", errors="replace")
                 old = args["old_string"]
@@ -1780,6 +2033,8 @@ class WorkspaceToolbox:
                 return "\n".join(hits) if hits else "(no matches)"
 
             if name == "RunCommand":
+                if self.coder_scope_guard:
+                    return "ERROR: Commands are disabled in guarded Coder mode. QA runs validation."
                 if self.read_only:
                     self._audit({"tool": "RunCommand", "command": args.get("command"), "policy_decision": "deny_readonly"})
                     return "ERROR: RunCommand is disabled in read-only mode."
@@ -1859,7 +2114,14 @@ def _compact_tool_messages(messages: list[dict[str, Any]], keep_recent: int = CO
                     fn = (tc.get("function") or {}).get("name")
                     raw_args = (tc.get("function") or {}).get("arguments") or ""
                     if fn in ("Write", "Edit") and len(raw_args) > 1000:
-                        tc["function"]["arguments"] = json.dumps({"compacted": True, "tool": fn})
+                        try:
+                            prior = json.loads(raw_args)
+                        except (ValueError, TypeError):
+                            continue
+                        if not isinstance(prior, dict):
+                            continue
+                        target = prior.get("path")
+                        tc["function"]["arguments"] = json.dumps({"path": target, "compacted": True})
                         compacted += 1
     return compacted
 
@@ -1941,6 +2203,23 @@ def ask_qwen(
     }
 
 
+class ModelToolArgumentsError(RuntimeError):
+    """The local model could not produce valid tool arguments after one retry."""
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
+    try:
+        return exc.read().decode("utf-8", errors="replace")
+    except (OSError, AttributeError):
+        return ""
+    finally:
+        exc.close()
+
+
+def _is_malformed_tool_http_error(exc: urllib.error.HTTPError, body: str) -> bool:
+    return exc.code == 500 and "failed to parse tool call arguments as json" in body.lower()
+
+
 def run_coding_task(
     task: str,
     workspace_dir: str,
@@ -1963,7 +2242,12 @@ def run_coding_task(
     max_tokens: int = 4096,
     command_timeout: int = 120,
     sandbox_config: dict[str, Any] | None = None,
+    public_repo_lookup: Callable[[], dict[str, Any]] | None = None,
+    coder_scope_guard: bool = False,
+    approved_test_paths: list[str] | None = None,
+    coder_test_globs: list[str] | None = None,
 ) -> dict[str, Any]:
+    coder_scope_guard = coder_scope_guard and not read_only
     if is_unc_path(workspace_dir):
         raise ValueError(f"UNC workspace_dir '{workspace_dir}' is blocked by security policy.")
     ws = Path(workspace_dir).resolve()
@@ -1989,27 +2273,50 @@ def run_coding_task(
         audit_hook=audit_hook,
         command_timeout=command_timeout,
         sandbox_config=sandbox_config,
+        public_repo_lookup=public_repo_lookup,
+        coder_scope_guard=coder_scope_guard,
+        approved_test_paths=approved_test_paths,
+        coder_test_globs=[item.casefold() for item in coder_test_globs or []],
     )
 
-    prompt_parts = [f"Workspace: {ws}", f"Task:\n{task}"]
+    prompt_parts = [f"Workspace: {ws}"]
     if allowed_files:
         prompt_parts.append("Allowed Files (ONLY modify these):\n- " + "\n- ".join(allowed_files))
     if allowed_file_globs:
         prompt_parts.append("Allowed File Globs:\n- " + "\n- ".join(allowed_file_globs))
-    if validation_command and not read_only:
+    effective_system = system_prompt or SYSTEM_PROMPT
+    if coder_scope_guard:
+        effective_system += (
+            "\nGuarded Coder rules supersede the generic testing and completion instructions above. "
+            "Use exact relative file names for writes. Never edit test files without a listed exact approval "
+            "or work around the allowed-file rules. If you need another file, call need_scope_expansion "
+            "with exact relative paths and one reason instead of done; this ends your turn without approval. "
+            "Do not run commands: QA runs validation independently."
+        )
+        if toolbox.approved_test_paths:
+            prompt_parts.append("Exact test exceptions (also require normal write allowlist):\n- " +
+                                "\n- ".join(sorted(p.relative_to(ws).as_posix() for p in toolbox.approved_test_paths)))
+    elif validation_command and not read_only:
         prompt_parts.append(f"Validation Command (run via RunCommand before calling done):\n{validation_command}")
 
+    prompt_parts.append(f"Task:\n{task}")
+
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt or SYSTEM_PROMPT},
+        {"role": "system", "content": effective_system},
         {"role": "user", "content": "\n\n".join(prompt_parts)},
     ]
 
-    schemas = READONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
+    schemas = _workspace_tool_schemas(read_only, coder_scope_guard)
+    if public_repo_lookup is not None:
+        schemas = [*schemas, PUBLIC_REPO_SCHEMA]
     summary = ""
     iterations_used = 0
     stopped = False
     hit_max_iterations = False
+    scope_expansion_request = None
 
+    rejected_previous_response = False
+    raise_output_on_retry = False
     for idx in range(max_iterations):
         if stop_check and stop_check():
             stopped = True
@@ -2017,7 +2324,9 @@ def run_coding_task(
             break
 
         iterations_used = idx + 1
-        if _messages_char_len(messages) > COMPACTION_CHAR_THRESHOLD:
+        turn_effort = "off" if coder_scope_guard else reasoning_effort
+        turn_limit = max(max_tokens, 8192) if coder_scope_guard and raise_output_on_retry else max_tokens
+        if not _CONTEXT_ROLE.get() and _messages_char_len(messages) > COMPACTION_CHAR_THRESHOLD:
             _compact_tool_messages(messages)
 
         try:
@@ -2026,15 +2335,11 @@ def run_coding_task(
                 base_url=base_url,
                 model=active_model,
                 tools=schemas,
-                reasoning_effort=reasoning_effort,
-                max_tokens=max_tokens,
+                reasoning_effort=turn_effort,
+                max_tokens=turn_limit,
             )
         except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
+            err_body = _read_http_error_body(exc)
             if exc.code == 400 and ("exceed_context_size" in err_body.lower() or "context" in err_body.lower()):
                 _compact_tool_messages(messages, keep_recent=2)
                 data = _call_chat(
@@ -2042,14 +2347,90 @@ def run_coding_task(
                     base_url=base_url,
                     model=active_model,
                     tools=schemas,
-                    reasoning_effort=reasoning_effort,
-                    max_tokens=max_tokens,
+                    reasoning_effort=turn_effort,
+                    max_tokens=turn_limit,
                 )
+            elif _is_local_url(base_url) and _is_malformed_tool_http_error(exc, err_body):
+                if stop_check and stop_check():
+                    stopped = True
+                    summary = "Stopped before retrying malformed model tool arguments."
+                    break
+                if audit_hook:
+                    audit_hook({"action": "retry_malformed_model_tool_arguments", "http_status": 500})
+                messages.append({"role": "user", "content":
+                    "Your last response was rejected before its tools ran. Continue from the last "
+                    "valid result. Make one small tool call with valid JSON; for large files, use "
+                    "a short skeleton and several small edits. Do not repeat prior successful edits."})
+                try:
+                    data = _call_chat(messages=messages, base_url=base_url, model=active_model,
+                                      tools=schemas, reasoning_effort=turn_effort,
+                                      max_tokens=max(turn_limit, 8192) if coder_scope_guard else turn_limit)
+                except urllib.error.HTTPError as retry_exc:
+                    retry_body = _read_http_error_body(retry_exc)
+                    if _is_malformed_tool_http_error(retry_exc, retry_body):
+                        raise ModelToolArgumentsError(
+                            "Local Coder returned malformed tool arguments twice for one step."
+                        ) from retry_exc
+                    raise
             else:
                 raise
 
-        msg = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        msg = choice["message"]
         tool_calls = msg.get("tool_calls") or []
+        parsed = []
+        rejection = None
+        try:
+            for tc in tool_calls:
+                fn = tc["function"]["name"]
+                raw_args = tc["function"]["arguments"]
+                args = json.loads(raw_args)
+                if not isinstance(fn, str) or not fn or not isinstance(args, dict):
+                    raise ValueError("Tool arguments must be a JSON object.")
+                # Reject values that Python accepts but strict JSON parsers reject.
+                json.dumps(args, allow_nan=False)
+                parsed.append((tc, fn, args))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            rejection = "invalid_tool_arguments"
+        if choice.get("finish_reason") == "length":
+            rejection = "truncated_response"
+        if coder_scope_guard and not rejection:
+            requests = [args for _, fn, args in parsed if fn == "need_scope_expansion"]
+            if requests:
+                try:
+                    if len(requests) != 1:
+                        raise ValueError("Make exactly one scope expansion request.")
+                    scope_expansion_request = _parse_scope_request(requests[0], ws)
+                except (OSError, ValueError):
+                    rejection = "invalid_scope_expansion_request"
+                else:
+                    # Scope requests take priority over all other calls in the response.
+                    # Not even preceding valid writes in this batch may be executed.
+                    summary = "Coder paused to request Planner review of additional files."
+                    toolbox._audit({"action": "scope_expansion_requested", "paths": scope_expansion_request["paths"]})
+                    break
+        if rejection:
+            # Never add the rejected assistant message or orphan tool replies to chat history.
+            # Validate the entire batch first so retrying cannot repeat partial writes.
+            if audit_hook:
+                audit_hook({"action": "discarded_invalid_model_response",
+                            "reason": rejection, "finish_reason": choice.get("finish_reason")})
+            if rejected_previous_response:
+                raise ModelToolArgumentsError("Local Coder sent two invalid or incomplete responses for one step.")
+            rejected_previous_response = True
+            raise_output_on_retry = choice.get("finish_reason") == "length"
+            if audit_hook and coder_scope_guard and raise_output_on_retry:
+                audit_hook({"action": "increase_output_budget_once",
+                            "previous_max_tokens": turn_limit, "retry_max_tokens": max(max_tokens, 8192)})
+            messages.append({"role": "user", "content":
+                "The preceding response was discarded without running any of its tools. "
+                "Resume from the last successful tool result. Make one small valid JSON tool call. "
+                "For long files, write a short skeleton, then add one small section per edit. "
+                "A scope request must have one call with at most 12 exact relative file paths and one short reason."})
+            continue
+
+        rejected_previous_response = False
+        raise_output_on_retry = False
         messages.append(
             {
                 "role": "assistant",
@@ -2062,18 +2443,9 @@ def run_coding_task(
             summary = (msg.get("content") or "").strip() or "(completed without tool call)"
             break
 
-        for tc in tool_calls:
-            fn = tc["function"]["name"]
-            raw_args = tc["function"].get("arguments") or "{}"
-            try:
-                args = json.loads(raw_args)
-            except json.JSONDecodeError as exc:
-                result = f"ERROR: invalid JSON arguments: {exc}"
-                messages.append({"role": "tool", "tool_call_id": tc.get("id", f"c_{idx}"), "content": result})
-                continue
-
+        for tc, fn, args in parsed:
             if fn == "done":
-                summary = args.get("summary") or (msg.get("content") or "").strip()
+                summary = args.get("summary") or (msg.get("content") or "").strip() or "Completed."
                 break
 
             result = toolbox.execute(fn, args)
@@ -2091,7 +2463,7 @@ def run_coding_task(
         summary = f"Reached max_iterations ({max_iterations}) before calling done."
 
     validation_result: dict[str, Any] | None = None
-    if validation_command and not read_only and not stopped:
+    if validation_command and not read_only and not stopped and not coder_scope_guard:
         ok, reason = validate_shell_command(
             validation_command,
             shell_allowlist=shell_allowlist,
@@ -2178,6 +2550,7 @@ def run_coding_task(
         "iterations": iterations_used,
         "hit_max_iterations": hit_max_iterations,
         "stopped": stopped,
+        "scope_expansion_request": scope_expansion_request,
         "elapsed_s": round(time.time() - t0, 2),
     }
 

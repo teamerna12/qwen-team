@@ -65,6 +65,10 @@
 
 เมื่อเปิดหน้าเว็บ `http://127.0.0.1:8088/` ขึ้นมา จะเห็นหน้าจอแบ่งเป็น 4 ส่วนหลักๆ:
 
+**Dashboard layout:** Start a task from the center composer. Search and inspect previous runs from the sidebar. Open **Settings** (gear) for the repository path, per-role models, sandbox, Preflight Doctor, and Cloud Codex/GitHub options. **Emergency STOP** stays at the top, outside Settings.
+
+In **Settings → Context per model**, enter the requested token windows for the installed llama-swap profiles. **Save context** changes only the selected values in the launcher config after it validates the file; it does not restart llama-swap, change standalone launchers, or verify that the GPU can fit the values. The next llama-swap start reads the saved settings. If a model does not start or its measured slot is smaller, reduce the setting.
+
 ### ส่วนที่ 1: แถบด้านบน (ปุ่มเบรกฉุกเฉิน)
 - ป้าย **`STOP: OFF`** (สีเขียว) = ระบบพร้อมทำงานปกติ
 - ปุ่มสีแดง **`Emergency STOP`** = กดเมื่ออยากสั่งหยุด AI ทันที (AI จะหยุดเมื่อจบขั้นตอนย่อยที่กำลังทำอยู่)
@@ -78,6 +82,8 @@
 - กด **`Run Preflight Doctor`** ก่อนเริ่มงาน เพื่อตรวจ VRAM, โมเดล, Git และ Sandbox (ถ้าได้ `"ok": false` ให้ดู `errors` และแก้ก่อนเริ่มงาน)
 
 ### ส่วนที่ 3: กล่อง `Launch New Run` (ช่องสั่งงาน AI)
+
+**Local Qwen models**: Pick a local model separately for Planner (also Triage), Coder, Tester, and Reviewer. Default keeps the existing routing and fallback. Explicit choices apply only to the new run, are retained on resume, and pause the run if the selected model cannot start instead of switching models silently. Changing a selection does not load a model or enable Cloud Codex.
 กรอกแค่ 2 ช่องหลัก แล้วกดปุ่ม:
 1. **`Repository Path`**: ใส่ที่อยู่โฟลเดอร์โปรเจกต์ที่ต้องการให้ AI แก้ (ต้องเป็นโฟลเดอร์ Git บนเครื่องนี้ เช่น `C:\Projects\my-app` — ห้ามใส่ path เครือข่าย `\\server\...`)
 2. **`Task Prompt`**: พิมพ์คำสั่งงานที่อยากให้ทำ (ภาษาไทยหรืออังกฤษก็ได้)
@@ -221,3 +227,117 @@ C:\Qwen\qwen-team.cmd clean --cwd C:\path\to\your-repo --older-than 7d --keep 10
 | `agents\qwen_team.py` | สมองหลักของระบบ `qwen-team` |
 | `agents\qwen_team_ui.py` | โค้ดหน้าเว็บควบคุม |
 | `agents\test_qwen_team.py` | ชุดทดสอบอัตโนมัติสำหรับตรวจเช็กระบบ |
+
+
+## Local model traces
+
+Full local-model HTTP traces are on by default for pipeline starts and resumes,
+including Dashboard and queue runs. On Windows, look under
+%LOCALAPPDATA%/QwenTeam/traces/<UTC date>/<run ID>/. The run state lists
+the exact files in model_trace_files. These include full local Qwen chat payloads,
+responses and error bodies, correlated by request ID with timing. They do not
+include headers, query strings, or separate remote-model or Codex traffic.
+File contents can appear when passed to Qwen. Treat the traces as sensitive
+local files; do not commit or share them. Set QWEN_MODEL_TRACE=off in the launcher
+environment to disable this default. Trace files are not automatically deleted.
+
+## Attempt evidence, scope approvals and fallback
+
+For new runs, the runner stores per-attempt evidence in
+.qwen-team/runs/<run ID>/attempt_XX/. JSON includes the pinned base, attempt,
+diff hash and Git checkpoint. The canonical patch includes non-ignored new files.
+Open a checkpoint without touching the working branch using
+git worktree add --detach <separate-directory> <checkpoint-sha>.
+The state best_attempt field retains the strongest verified candidate (otherwise
+the first equally ranked runnable attempt). The runner never rolls back a newer
+attempt automatically merely because an older checkpoint ranked better.
+
+Runner validation uses the allowed command, records its log and bounds excerpts
+in JSON; a missing/blocked/timeout validation is Unverified, not a failed test.
+The runner rejects changed trees after validation or review. After any Codex
+patch the previous evidence is invalid and offline QA runs on the new tree.
+
+Coder scope requests pause without granting any new files. To approve the exact
+list from scope_request.json, run:
+    qwen-team.cmd resume --cwd <repo> --run-id <id> --approve-scope path1 --approve-scope path2
+For a one-file request provide one flag. The pending worktree must be unchanged;
+test, protected and secret paths cannot be expanded through this operation.
+Coder cannot edit test files unless they are exact paths in both plan allowed_files
+and test_edit_files. Do not use a test exception to weaken existing assertions.
+
+The same consecutive error fingerprint or candidate diff, or the configured
+max_total_code_attempts limit (default four), reaches the escalation gate
+without another Coder loop. Codex still requires explicit opt-in, its existing
+scoped file gate, available calls/time and the authenticated account. Local-only
+runs record a local handoff without sending data.
+
+### Context packets for new runs
+
+- Planner reads a shallow tracked-file outline before exploring. A plan keeps exact editable paths
+  and read-only references separate. Coder starts a new session each attempt and sees selected
+  current source, a short ledger, and the latest relevant error instead of old model conversations.
+- The QA runner executes the configured tests directly. The raw log remains in the attempt folder
+  and the JSON report includes a bounded failure excerpt. New tests are planned and written by Coder,
+  not silently changed by QA.
+- Reviewer reads only the pinned QA checkpoint's exact diff and test evidence. Large diffs are
+  reviewed in separate complete-file groups, and an oversized individual patch cannot be approved
+  by reviewing only its first or last lines.
+- Input budgets are 24,576 tokens for Planner/Triage, 32,768 for Coder and 24,576 for Reviewer.
+  The older model QA path uses 8,192. These are runner budgets, not model limits. The runner reserves
+  the requested output plus headroom from a known slot context, counts with the local template and
+  tokenizer when available, and records an explicitly labeled byte estimate otherwise. Context
+  audits show counts, usage, available runtime timings, and whether the request fit. A required
+  prompt that does not fit pauses the run; no cloud escalation is triggered only by checkout size.
+- Codex still receives only the already permitted text snapshot; candidate identity and error
+  signatures can accompany it. No host paths become writable and no raw prompt/log gets sent.
+
+The **Run details → Timeline & QA** panel refreshes context measurements every 10 seconds
+while visible. Each model stage or retry shows the latest request's prompt tokens and
+its percentage of the active model window (or of the input budget if the window is
+unknown). The runner sticks to the input budget even when the model window is larger.
+An approximation is labeled separately; older runs without data and script-only QA
+do not display a synthetic percentage.
+
+A guarded Coder uses low-overhead tool turns with model reasoning disabled where the
+runtime supports it. If generation hits the output ceiling, the incomplete tool batch is
+discarded and one local retry gets up to 8,192 output tokens (without increasing input
+context). When a timed-out Coder has already made scoped changes, **Resume run** pins the
+saved candidate and runs QA first rather than asking Coder to rewrite it. The normal test,
+review and candidate-hash checks still apply. Emergency STOP is not auto-cleared.
+
+### Local milestone pilot
+
+Run the experimental worker with \`python agents/qwen_milestones.py <repo>/milestones.json\`
+using an available Python executable. A trusted local manifest pins the base Git commit and
+explicitly lists each milestone's task, exact write paths, read-only paths, validation command,
+and minimum verified test count. It uses local Qwen and the already available offline Python
+Docker image. An explicit scope skips the Planner model round; test and review remain required.
+A later milestone starts from the last verified commit. The worker will not re-run a recorded
+milestone or a finished child recovered after interruption. The existing dashboard shows child runs.
+\`--prove-restart <milestone-id>\` is a pilot test: stop the worker after the named child's commit
+but before its project record, then automatically start a new worker to reconcile and continue.
+This option does not install a service, launch at Windows startup, or resume Emergency STOP.
+
+**On the Dashboard:** choose **Projects** and select a recent project or enter the absolute
+local Git repository folder that contains its `milestones.json`. The preview shows each
+milestone's file scope, test command and minimum tests. **Start project** checks that the
+manifest still matches that preview, then starts the local worker. The dialog updates the
+current stage, verified test counts and local commits, and **Open run** shows the underlying
+timeline and QA evidence. A completed project is read-only. Another active GPU run or an
+active Emergency STOP prevents starting. This interface does not install a reboot service.
+
+### Resume a project after a restart
+
+In **Projects**, check **Continue after Qwen Team restarts** before starting or
+continuing a project. Only one project can be armed at a time. The Dashboard
+stores that choice with the exact reviewed manifest hash. On the next Dashboard
+start, it waits for local llama-swap, the approved local Docker image, and an idle
+GPU, then attempts recovery once. It does not retry blocked or explicitly paused
+work. Emergency STOP disarms recovery; clearing STOP does not re-arm it.
+
+After login, run start-qwen-recovery.ps1 to start any missing local Qwen
+services, and make sure Docker Desktop's Linux engine is running. The script
+does not install a Windows startup task, pull images, or replace an existing
+listener. Automatic launch at Windows sign-in can be configured separately if
+permitted. Recovery reuses verified checkpoints; it cannot restore a model
+generation in progress. Run locally only; no Codex or publishing.

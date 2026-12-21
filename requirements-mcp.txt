@@ -1,0 +1,2 @@
+# Optional; only install in an approved local environment, never automatically.
+mcp==1.30.0
