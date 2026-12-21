@@ -78,3 +78,4 @@ def check_test_runtime(command, workspace, config, env):
     except (OSError, ValueError, TypeError) as exc:
         return f"Could not verify the validation runtime in the {label}: {exc}"
     return None
+

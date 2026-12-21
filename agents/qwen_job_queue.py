@@ -92,3 +92,4 @@ class JobQueue:
             else:
                 db.execute("UPDATE jobs SET status='interrupted' WHERE id=? AND status='claimed'", (ident,))
                 db.execute("UPDATE settings SET paused=1 WHERE id=1")
+

@@ -103,3 +103,4 @@ def snapshot():
         return _cache
     finally:
         _lock.release()
+

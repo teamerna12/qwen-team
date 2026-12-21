@@ -42,3 +42,4 @@ class ScopedCodexPatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             patch.apply(self.root, proposal, self.frozen, lambda _: False)
         self.assertEqual(self.file.read_bytes(), b"old = 1\r\n")
+

@@ -113,3 +113,4 @@ class TestRunChanges(unittest.TestCase):
         self.assertNotIn("unstaged content", preview["diff"])
         self.assertNotIn("untracked content", preview["diff"])
         self.assertFalse(preview["decision_allowed"])
+

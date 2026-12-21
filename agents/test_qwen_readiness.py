@@ -31,3 +31,4 @@ class ReadinessTests(unittest.TestCase):
         with patch.object(readiness.shutil, 'which', return_value=None):
             issue = readiness.check_test_runtime('pytest -q', Path.cwd(), {'runner': 'os'}, {})
         self.assertIn("pytest", issue)
+

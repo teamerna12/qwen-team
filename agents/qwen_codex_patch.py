@@ -145,3 +145,4 @@ def read_response(path):
         return json.loads(raw)
     except (ValueError, UnicodeError) as exc:
         raise ValueError("Codex did not return a valid patch response.") from exc
+
