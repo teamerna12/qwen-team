@@ -42,12 +42,18 @@ function engine({desktop,plan,record,delay=sleep,rules=permissions(),library}){
    if(j===job&&j.active)live={...frame,frameKey:randomUUID(),at:Date.now()}
   }catch(e){fail(j,e)}finally{reading=false}
  }
- async function execute(j,approved,save){
+ async function execute(j,approved,save,grant){
   if(j!==job||!j.active)return
   delete j.ticket
   delete j.until
   const a=j.action
   function completed(){
+   // A stale inspection or a failed click must not leave a reusable button grant.
+   if(grant){
+    try{
+     if(rules.check(j)==='deny'||!rules.remember(j,grant.mode,grant.scope))record(j,'สิทธิ์เปลี่ยนแล้ว ไม่ได้บันทึกกฎตามปุ่ม')
+    }catch{record(j,'คลิกสำเร็จ แต่บันทึกกฎตามปุ่มไม่ได้')}
+   }
    if(save&&library?.eligible(j)){
     try{
      library.learn(j,save==='photo'?j.reference:undefined)
@@ -94,7 +100,7 @@ function engine({desktop,plan,record,delay=sleep,rules=permissions(),library}){
    }
    else {
     const url=!approved&&a.action==='click'&&article(j.target)
-    await desktop({...a,...(url?{action:'article',url}:{}),id:j.target.id,stamp:j.target.stamp})
+    await desktop({...a,...(url?{action:'article',url}:{}),id:j.target.id,stamp:j.target.stamp,elementKey:j.target.elementKey})
    }
    if(j!==job||!j.active)return
    record(j,'สำเร็จ')
@@ -219,6 +225,11 @@ function engine({desktop,plan,record,delay=sleep,rules=permissions(),library}){
   },
   approve(ticket,mode='once',scope,save){
    if(!job.active||!job.ticket||ticket!==job.ticket||Date.now()>=job.until)return false
+   if((mode==='allow-session'||mode==='allow-always')&&identity(job).element){
+    if(!rules.canRemember(job,mode,scope)||rules.check(job)==='deny')return false
+    execute(job,true,save,{mode,scope})
+    return true
+   }
    if(mode!=='once'&&mode!=='deny-once'&&!rules.remember(job,mode,scope))return false
    if(mode.startsWith('deny-'))denied(job)
    else execute(job,true,save)
@@ -230,7 +241,9 @@ function engine({desktop,plan,record,delay=sleep,rules=permissions(),library}){
    const {control,target,pendingKey,scope,memory,reference,...s}=job
    if(job.ticket){
     if(library?.eligible(job))s.learning=reference&&library.photos(job)?'photo':'text'
-    s.canRemember=identity(job).remember
+    const key=identity(job)
+    s.canRemember=key.remember
+    s.followsButton=!!key.element
     s.sameSession=!!viewer&&viewer===scope
    }
    return {...s,manual:!!owner,mine:owns(client),app:target?.app,role:target?.role}

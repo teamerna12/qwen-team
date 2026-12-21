@@ -3,7 +3,7 @@
  const dialog=$('library'),controls=$('bookControls'),status=$('bookStatus'),error=$('bookError')
  const options=['learn','photos','retrieve','visual']
  const sources={approval:'จากการอนุมัติ',atraq:'ATRAQ · Screen Map',manual:'เพิ่มเอง'}
- let data,current,request=0
+ let data,current,request=0,preview=0
  function button(title,click,style=''){
   const b=document.createElement('button')
   b.textContent=title;b.onclick=click;b.className=style
@@ -26,10 +26,11 @@
   rows()
  }
  function rows(){
-  const term=$('bookSearch').value.trim().toLowerCase(),filter=$('bookFilter').value
-  const found=data.playbooks.filter(b=>(!filter||filter===b.source)&&(b.title+' '+b.note).toLowerCase().includes(term))
+  const term=$('bookSearch').value.trim().toLowerCase(),filter=$('bookFilter').value,state=$('bookState').value
+  const found=data.playbooks.filter(b=>(!filter||filter===b.source)&&(!state||b.enabled===(state==='enabled'))&&
+   (!term||(b.title+' '+b.note).toLowerCase().includes(term)||b.steps.some(s=>stepText(s).toLowerCase().includes(term))))
   const photos=data.playbooks.reduce((sum,b)=>sum+b.steps.filter(s=>s.image).length,0)
-  $('bookCount').textContent='แสดง '+found.length+' จาก '+data.playbooks.length+' คู่มือ · รูปทั้งหมด '+photos+'/500'
+  $('bookCount').textContent='แสดง '+found.length+' รายการ · คู่มือ '+data.playbooks.length+'/200 · รูป '+photos+'/500'
   $('bookRows').replaceChildren(...found.map((b,position)=>{
    const row=document.createElement('article'),meta=document.createElement('small')
    row.className='row'
@@ -42,7 +43,36 @@
    row.append(open,toggle)
    return row
   }))
-  if(!found.length)$('bookRows').textContent=data.playbooks.length?'ไม่พบคู่มือ ลองเปลี่ยนคำค้นหาหรือแหล่งที่มา':'ยังไม่มีคู่มือ เพิ่มเองหรือนำเข้าจาก ATRAQ ได้'
+  if(!found.length)$('bookRows').textContent=data.playbooks.length?'ไม่พบคู่มือ ลองเปลี่ยนคำค้นหาหรือตัวกรอง':'ยังไม่มีคู่มือ เพิ่มเองหรือนำเข้าจาก ATRAQ ได้'
+ }
+ function stepText(s){return [s.action,s.app,s.role,s.control,s.key,s.delta].filter(Boolean).join(' · ')}
+ function clearPreview(){
+  preview++
+  $('ragMatches').replaceChildren()
+  $('previewRag').disabled=false
+ }
+ $('ragTask').oninput=clearPreview
+ $('ragForm').onsubmit=async e=>{
+  e.preventDefault()
+  const id=++preview,matches=$('ragMatches')
+  $('previewRag').disabled=true
+  matches.textContent='กำลังค้นคู่มือ…'
+  try{
+   const result=await api('playbooks',{op:'preview',task:$('ragTask').value})
+   if(id!==preview||!dialog.open)return
+   if(result.error)throw Error(result.error)
+   matches.textContent=result.message||'พบ '+result.guides.length+' คู่มือ'
+   for(const guide of result.guides){
+    const article=document.createElement('article'),name=document.createElement('strong')
+    name.textContent=guide.title
+    article.append(name)
+    if(guide.note)article.append('\n'+guide.note)
+    for(const s of guide.steps)article.append('\n'+s.step+'. '+stepText(s)+(s.pictured?' · มีภาพตัวอย่าง':''))
+    matches.append(article)
+   }
+  }catch(err){
+   if(id===preview&&dialog.open)matches.textContent='ทดสอบไม่ได้ · '+err.message
+  }finally{if(id===preview)$('previewRag').disabled=false}
  }
  function detail(book){
   notice()
@@ -60,7 +90,7 @@
  function steps(){
   $('bookSteps').replaceChildren(...(current?.steps||[]).map((s,i)=>{
    const row=document.createElement('article'),label=document.createElement('p')
-   label.textContent=[i+1+'. '+s.action,s.app,s.role,s.control,s.key,s.delta,s.x!=null?[s.x,s.y].join(', '):'',new Date(s.at).toLocaleString('th-TH')].filter(Boolean).join(' · ')
+   label.textContent=[i+1+'. '+stepText(s),s.x!=null?[s.x,s.y].join(', '):'',new Date(s.at).toLocaleString('th-TH')].filter(Boolean).join(' · ')
    row.append(label)
    if(!s.image)return row
    const img=document.createElement('img'),tools=document.createElement('div')
@@ -87,6 +117,7 @@
  }
  async function run(d={},position){
   const id=++request
+  clearPreview()
   controls.disabled=true
   notice('กำลังดำเนินการ…')
   try{
@@ -113,7 +144,7 @@
     current=data.playbooks.find(b=>b.id===d.id)
     steps()
    }else{
-    if(d.op==='save'){$('bookSearch').value='';$('bookFilter').value=''}
+    if(d.op==='save')$('bookSearch').value=$('bookFilter').value=$('bookState').value=''
     list()
    }
    notice(result.message||(d.op?'บันทึกแล้ว':''))
@@ -127,20 +158,33 @@
   }finally{
    if(id===request){
     controls.disabled=!data
-    if(position!==undefined)$('bookRows').querySelectorAll('button[aria-pressed]')[position]?.focus({preventScroll:true})
+    if(position!==undefined){
+     const buttons=$('bookRows').querySelectorAll('button[aria-pressed]')
+     const focus=buttons[position]||buttons[buttons.length-1]||$('bookState')
+     focus.focus({preventScroll:true})
+    }
    }
   }
  }
- $('openLibrary').onclick=()=>{
+ openLibrary=filter=>{
   $('libraryUnavailable').hidden=true
   dialog.showModal()
-  $('bookSearch').value='';$('bookFilter').value=''
+  dialog.scrollTop=0
+  $('bookSearch').value=$('bookState').value='';$('bookFilter').value=filter
   run()
+ }
+ $('bookPending').onclick=()=>{
+  if(ticket&&leave()){dialog.close();reviewPending()}
  }
  dialog.oncancel=e=>{if(!leave())e.preventDefault()}
  $('closeLibrary').onclick=()=>{if(leave())dialog.close()}
  dialog.onclose=()=>{
+  if(dialog.open)return
   request++;data=current=null
+  clearPreview()
+  $('ragCheck').open=false
+  $('ragTask').value=$('bookCount').textContent=''
+  for(const key of options)$(key).checked=false
   $('bookRows').replaceChildren();$('bookSteps').replaceChildren()
   $('bookTitle').value=$('bookNote').value=$('bookSearch').value=''
   $('bookList').hidden=false;$('bookDetail').hidden=true
@@ -148,7 +192,7 @@
  }
  for(const key of options)$(key).onchange=()=>run({op:'settings',key,value:$(key).checked})
  $('bookSearch').oninput=rows
- $('bookFilter').onchange=rows
+ $('bookFilter').onchange=$('bookState').onchange=rows
  $('newBook').onclick=()=>detail(null)
  $('backBooks').onclick=()=>{if(leave()){notice();list();$('bookSearch').focus()}}
  $('reloadBooks').onclick=()=>run()

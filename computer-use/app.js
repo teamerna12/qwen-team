@@ -59,8 +59,10 @@ function disconnect(){
  clearStepPreview()
  stream?.close();stream=null;dirty=false;lastSync=0
  localStorage.removeItem('deskReconnect')
- $('settings').close()
  $('library').close()
+ $('approvals').close()
+ for(const button of document.querySelectorAll('.manager .pending')){button.hidden=true;button.textContent=''}
+ $('settings').close()
  $('workDialog').close()
  $('chats').close()
  $('nextTask').value='';$('workError').textContent=''
@@ -155,8 +157,19 @@ function update(s){
   setPaused(pausedBeforeReview)
   pausedBeforeReview=null
  }
- if(ticket!==s.ticket||s.learning!=='photo')clearStepPreview()
+ const decisionChanged=ticket!==s.ticket
+ if(decisionChanged||s.learning!=='photo')clearStepPreview()
  ticket=s.ticket
+ const pendingName=s.work?.spaces.find(x=>x.id===s.work.running)?.name
+ for(const button of document.querySelectorAll('.manager .pending')){
+  button.hidden=!ticket
+  const text=ticket?'ตรวจคำขออนุมัติ'+(pendingName?' · '+pendingName:'')+' ›':''
+  if(button.textContent!==text)button.textContent=text
+ }
+ if(approvals.open){
+  if(ruleSpace!==space||(decisionChanged&&!ticket))loadRules()
+  else ruleHint()
+ }
  $('stepOptions').hidden=!s.learning
  $('previewStep').hidden=s.learning!=='photo'
  $('saveStep').value=s.learning||''
@@ -164,12 +177,14 @@ function update(s){
  canRemember=!!s.canRemember
  sameSession=!!s.sameSession
  if(ticket)$('permissionHint').textContent=[
-  canRemember?'จำการอนุมัติเฉพาะคำสั่งและเป้าหมายเดิม':'ขั้นตอนนี้ให้อนุมัติได้ทีละครั้งเพื่อความปลอดภัย',
+  s.followsButton?'ถ้าจำสิทธิ์ ระบบจะตามปุ่มเดิมได้แม้ย้ายตำแหน่ง เฉพาะคำสั่งและหน้าต่างเดิม':
+  !canRemember?'ขั้นตอนนี้ให้อนุมัติได้ทีละครั้งเพื่อความปลอดภัย':
+  s.action?.action==='click'?'จำการคลิกเฉพาะคำสั่ง เป้าหมาย และพิกัดเดิม':'จำการอนุมัติเฉพาะคำสั่งและเป้าหมายเดิม',
   !sameSession?'สิทธิ์เซสชันใช้ได้จากเซสชันที่เริ่มงานเท่านั้น':'',
-  'เมื่อปฏิเสธ Qwen จะหาวิธีอื่น กฎถาวรใช้ทั้งเครื่อง แก้ไขได้ในตั้งค่า'
+  'เมื่อปฏิเสธ Qwen จะหาวิธีอื่น กฎถาวรใช้ทั้งเครื่อง ลบได้ในเมนูจัดการ Approved'
  ].filter(Boolean).join(' • ')
  $('review').hidden=!ticket
- $('reason').textContent=ticket?[s.work?.spaces.find(x=>x.id===s.work.running)?.name,s.reason,s.app,s.role,'เหลือ '+Math.ceil((s.until-s.now)/1000)+' วินาที'].filter(Boolean).join(' · '):''
+ $('reason').textContent=ticket?[pendingName,s.reason,s.app,s.role,'เหลือ '+Math.ceil((s.until-s.now)/1000)+' วินาที'].filter(Boolean).join(' · '):''
  $('action').textContent=ticket?JSON.stringify(s.action,null,2):''
  click=ticket&&s.action?.action==='click'?s.action:null
  overlay()
@@ -444,7 +459,13 @@ $('stop').onclick=async()=>{
  if(ok)stopNotice=setTimeout(()=>{result.textContent=''},4000)
 }
 $('queueStop').onclick=()=>command('stop',{current:workState?.current??null})
-$('queueReview').onclick=()=>{$('workDialog').close();closeSmallPanel();$('drawer').hidden=true;fold(false)}
+function reviewPending(){
+ if(!ticket)return
+ approvals.close();$('settings').close();$('workDialog').close()
+ closeSmallPanel();$('drawer').hidden=true;fold(false)
+ $('reason').focus()
+}
+$('queueReview').onclick=$('reviewPending').onclick=reviewPending
 function clearStepPreview(){
  $('stepPreview').hidden=true
  $('stepPreview').removeAttribute('src')
@@ -480,12 +501,6 @@ $('writeNow').onclick=()=>{
  fold(false)
  localStorage.setItem('deskFold','0')
  task.focus()
-}
-for(const link of document.querySelectorAll('.rulesLink'))link.onclick=()=>{
- $('prefs').click()
- $('rulePrefs').open=true
- $('settings').scrollTop=0
- $('rulePrefs').querySelector('summary').focus()
 }
 $('showLive').onclick=$('resumePreview').onclick=()=>{if(paused)$('toggle').click()}
 $('toggle').onclick=()=>{
@@ -862,31 +877,122 @@ async function refreshModels(action='',data={}){
   }else renderModels(s)
  }catch(e){$('modelError').textContent=e.message}
 }
-async function loadRules(id){
- const list=$('ruleList')
- list.textContent='กำลังอ่านสิทธิ์…'
- try{
-  const rows=await api(id?'permissions/remove':'permissions',id?{id}:{})
-  if(!connected||!$('settings').open)return
-  list.textContent=rows.length?'':'ยังไม่มีสิทธิ์ที่จำไว้'
-  for(const r of rows.reverse()){
-   const row=document.createElement('div'),text=document.createElement('span'),remove=document.createElement('button')
-   row.className='row between'
-   text.textContent=[r.effect==='allow'?'อนุมัติ':'ไม่อนุมัติ',r.session?'เซสชันนี้':'ถาวร',r.label,new Date(r.created).toLocaleString('th-TH')].join(' · ')
-   remove.textContent='ลบกฎ'
-   remove.onclick=()=>{if(confirm('ลบกฎนี้หรือไม่\n'+text.textContent))loadRules(r.id)}
-   row.append(text,remove);list.append(row)
-  }
- }catch{list.textContent='จัดการสิทธิ์ไม่ได้ กรุณาเปิดใหม่อีกครั้ง'}
+const approvals=$('approvals')
+let ruleSpace,ruleRequest=0,ruleRows,showHistory=false
+function ruleHint(){
+ const name=workState?.spaces.find(x=>x.id===space)?.name||'ที่เลือก'
+ const hint=showHistory?'แสดงการอนุมัติและปฏิเสธจาก 500 เหตุการณ์ล่าสุดของเครื่อง รวมการใช้กฎเดิมและการอนุมัติครั้งเดียว':
+  'แสดงกฎชั่วคราวของคุณในเซสชัน “'+name+'” และกฎถาวรที่ใช้ร่วมกันทั้งเครื่อง กฎปฏิเสธมีผลก่อนกฎอนุมัติ'
+ if($('ruleHint').textContent!==hint)$('ruleHint').textContent=hint
 }
-$('rulePrefs').ontoggle=()=>{if($('rulePrefs').open)loadRules()}
+function approvalHistory(events){
+ // The log is newest first. Reusing a rule records two adjacent events for one decision.
+ const rows=[]
+ for(const [i,e] of events.entries()){
+  const previous=events[i+1]
+  if(e.event==='อนุมัติแล้ว'&&previous?.event==='ใช้สิทธิ์ที่จำไว้'&&previous.job===e.job&&previous.step===e.step)continue
+  if(!['อนุมัติแล้ว','ใช้สิทธิ์ที่จำไว้','ไม่อนุมัติ • หาวิธีอื่น'].includes(e.event))continue
+  rows.push({effect:e.event==='ไม่อนุมัติ • หาวิธีอื่น'?'deny':'allow',created:e.time,
+   label:e.action+' · งาน '+e.job+' · ขั้นที่ '+e.step,reused:e.event==='ใช้สิทธิ์ที่จำไว้'})
+ }
+ return rows
+}
+function renderRules(message=''){
+ const term=$('ruleSearch').value.trim().toLowerCase(),effect=$('ruleEffect').value,scope=$('ruleScope').value
+ const list=showHistory?$('approvalEvents'):$('ruleList')
+ const matches=ruleRows.filter(r=>(!effect||r.effect===effect)&&
+  (showHistory||!scope||r.session===(scope==='session'))&&r.label.toLowerCase().includes(term))
+ $('ruleStatus').textContent=message+'แสดง '+matches.length+' จาก '+ruleRows.length+' รายการ'
+ list.replaceChildren(...matches.map((r,i)=>{
+  const row=document.createElement('article'),info=document.createElement('div'),title=document.createElement('strong'),meta=document.createElement('small')
+  row.className='row between'
+  title.className=r.effect
+  title.textContent=r.effect==='deny'?'ปฏิเสธ':r.reused?'อนุมัติด้วยสิทธิ์ที่จำไว้':'อนุมัติ'
+  const period=r.session?'เซสชันนี้':'ถาวรทั้งเครื่อง'
+  const binding=r.followsButton?'ตามปุ่ม · พิกัดที่แสดงคือตำแหน่งเดิม':
+   r.effect==='allow'&&r.label.startsWith('click · ')?'เฉพาะพิกัดเดิม':''
+  meta.textContent=[showHistory?'':period,binding,new Date(r.created).toLocaleString('th-TH')].filter(Boolean).join(' · ')
+  info.append(title,' · '+r.label,meta)
+  row.append(info)
+  if(!showHistory){
+   const remove=document.createElement('button')
+   remove.className='remove'
+   remove.textContent='ลบกฎ'
+   remove.setAttribute('aria-label','ลบกฎ'+title.textContent+' '+r.label+' '+period)
+   remove.onclick=()=>{
+    if(space!==ruleSpace)return loadRules()
+    const warning=r.effect==='deny'?'เมื่อเอากฎปฏิเสธออก ขั้นตอนนี้อาจทำงานอัตโนมัติได้อีก':'การลบมีผลกับขั้นตอนถัดไป'
+    if(confirm('ลบกฎ'+title.textContent+'นี้หรือไม่\n'+r.label+'\n'+meta.textContent+'\n'+warning))loadRules(r.id,i)
+   }
+   row.append(remove)
+  }
+  return row
+ }))
+ if(!matches.length)list.textContent=ruleRows.length?'ไม่พบรายการที่ตรงกับตัวกรอง':showHistory?'ไม่มีประวัติการอนุมัติหรือปฏิเสธในช่วงนี้':'ยังไม่มีสิทธิ์ที่จำไว้'
+}
+async function loadRules(id,position){
+ const request=++ruleRequest
+ ruleSpace=space
+ ruleHint()
+ $('ruleControls').disabled=true
+ $('ruleError').textContent=''
+ $('ruleStatus').textContent=id?'กำลังลบกฎ…':'กำลังโหลด…'
+ ruleRows=null
+ $('ruleList').replaceChildren();$('approvalEvents').replaceChildren()
+ try{
+  const rows=await api(showHistory?'log':id?'permissions/remove':'permissions',id?{id}:{})
+  if(!connected||!approvals.open||request!==ruleRequest||space!==ruleSpace)return
+  ruleRows=showHistory?approvalHistory(rows):rows.reverse()
+  renderRules(id?'ลบกฎแล้ว · ':'')
+ }catch{
+  if(request!==ruleRequest||!approvals.open)return
+  $('ruleStatus').textContent=''
+  $('ruleError').textContent=(id?'ยืนยันการลบกฎไม่ได้':'โหลดข้อมูลไม่ได้')+' กรุณากดโหลดใหม่เพื่อตรวจสอบรายการล่าสุด'
+ }finally{
+  if(request===ruleRequest){
+   $('ruleControls').disabled=!ruleRows
+   if(id&&approvals.open)($('ruleList').querySelectorAll('button')[position]||$('ruleReload')).focus()
+  }
+ }
+}
+function ruleView(history){
+ showHistory=history
+ $('savedRules').setAttribute('aria-pressed',String(!history))
+ $('ruleHistory').setAttribute('aria-pressed',String(history))
+ $('ruleList').hidden=$('ruleScope').hidden=history
+ $('approvalEvents').hidden=!history
+ $('ruleSearch').placeholder=history?'ค้นหาการกระทำหรือรหัสงาน…':'ค้นหาการกระทำหรือแอป…'
+ $('ruleSearch').value=$('ruleScope').value=$('ruleEffect').value=''
+ loadRules()
+}
+for(const link of document.querySelectorAll('.rulesLink,#rulePrefs,#sideApproved,#menuApproved'))link.onclick=()=>{
+ closeSmallPanel()
+ approvals.showModal()
+ approvals.scrollTop=0
+ ruleView(false)
+}
+$('closeApprovals').onclick=()=>approvals.close()
+approvals.onclose=()=>{
+ if(approvals.open)return
+ ruleRequest++;ruleRows=ruleSpace=null
+ $('ruleSearch').value=''
+ for(const id of ['ruleList','approvalEvents','ruleHint','ruleStatus','ruleError'])$(id).replaceChildren()
+}
+$('ruleHistory').onclick=()=>ruleView(true)
+$('savedRules').onclick=()=>ruleView(false)
+$('ruleReload').onclick=()=>loadRules()
+$('ruleSearch').oninput=$('ruleEffect').onchange=$('ruleScope').onchange=()=>renderRules()
 // The previous server can serve an updated app.js before it knows about library.js.
-$('openLibrary').onclick=()=>{
+let openLibrary=()=>{
+ if(approvals.open){$('ruleError').textContent=$('libraryUnavailable').textContent;return}
+ if(!$('settings').open)$('prefs').click()
  $('libraryUnavailable').hidden=false
 }
+for(const id of ['menuRag','sideRag','openLibrary','approvedBooks'])$(id).onclick=()=>{
+ closeSmallPanel()
+ openLibrary(id==='approvedBooks'?'approval':'')
+}
 $('prefs').onclick=()=>{
- $('rulePrefs').open=false
- $('ruleList').replaceChildren()
  $('settings').showModal()
  $('modelError').textContent=''
  refreshModels()
