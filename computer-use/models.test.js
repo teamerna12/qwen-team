@@ -1,6 +1,32 @@
 const test=require('node:test'),assert=require('node:assert/strict')
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto')
 const models=require('./models')
+test('local vision pairs use existing files and distinguish a quant-only Holo name',t=>{
+ const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'cu-models-'))
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+ const holo='Holo-3.1-35B-A3B',muse='Muse-Glimmer-1.5-30B'
+ for(const [folder,weight,mm] of [[holo,'q4_k_m.gguf','mmproj.f16.gguf'],[muse,muse+'-INT4-Q4_K.gguf','mmproj-'+muse+'-INT4.gguf']]){
+  fs.mkdirSync(path.join(dir,folder))
+  for(const name of [weight,mm,weight+'.partial.chunk'])fs.writeFileSync(path.join(dir,folder,name),'GGUF')
+ }
+ const [h,m]=models.inventory(dir).sort((a,b)=>a.label.localeCompare(b.label))
+ assert.equal(h.label,holo+' • Q4_K_M')
+ assert.equal(h.id,crypto.createHash('sha256').update(h.file).digest('hex'))
+ assert.equal(h.mm,path.join(dir,holo,'mmproj.f16.gguf'))
+ assert.equal(m.label,muse+'-INT4-Q4_K')
+ assert.equal(m.mm,path.join(dir,muse,'mmproj-'+muse+'-INT4.gguf'))
+ assert.deepEqual([h.reason,m.reason],['',''])
+ const bin=path.resolve(__dirname,'../bin'),bundled=path.join(bin,'llama-server.exe')
+ assert.equal(models.serverFor(m.file,dir).exe,bundled)
+ const exe=path.join(dir,'QwenTeam','Muse-Glimmer-Trial','runtime','llama-server.exe')
+ fs.mkdirSync(path.dirname(exe),{recursive:true})
+ fs.writeFileSync(exe,'')
+ const runtime=models.serverFor(m.file,dir)
+ assert.equal(runtime.exe,exe)
+ const key=Object.keys(runtime.env).find(k=>k.toUpperCase()==='PATH')
+ assert.equal(runtime.env[key].split(path.delimiter)[0],bin)
+ assert.equal(models.serverFor(h.file,dir).exe,bundled)
+})
 test('scan groups split weights and rejects incomplete and text-only sets',()=>{
  const names=['a-00001-of-00002.gguf','a-00002-of-00002.gguf','mtp-a.gguf','mmproj-a.gguf']
  assert.equal(models.groups(names).length,1)
@@ -16,7 +42,7 @@ test('verified GGUF pair is published together and corrupt files are discarded',
  const names=['a.gguf','mmproj-a.gguf']
  const meta={size:data.length,lfs:{sha256:crypto.createHash('sha256').update(data).digest('hex')}}
  const c={repo:'owner/repo',sha:'a'.repeat(40),files:new Map(names.map(n=>[n,meta]))}
- const dir=fs.mkdtempSync(path.resolve(__dirname,'private/model-test-'))
+ const dir=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'model-test-'))
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
  const dest=path.join(dir,'pair')
  t.mock.method(global,'fetch',async url=>{
