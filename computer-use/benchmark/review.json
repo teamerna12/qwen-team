@@ -1,0 +1,31 @@
+{
+  "Qwen": {
+    "sha256": "7AEF2294D5B6DD477E922EC36B026AB49BCB239C49E985860DBF840D602C4E1E",
+    "correct": [
+      "V2",
+      "V4",
+      "V5",
+      "R1",
+      "R2",
+      "R3",
+      "R4",
+      "I5",
+      "I6"
+    ],
+    "incorrect": []
+  },
+  "Muse": {
+    "sha256": "AA406EA127C9F6EEF17084B3A8AA85B1C1D1EC9DDE0E75798944226E9382BAE1",
+    "correct": [],
+    "incorrect": []
+  },
+  "Holo": {
+    "sha256": "66EA1461CE5229E966A641870A678F7B1037418778D7480A0F0696EB05E5FCE4",
+    "correct": [
+      "I6"
+    ],
+    "incorrect": [
+      "I3"
+    ]
+  }
+}

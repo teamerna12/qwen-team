@@ -6,6 +6,20 @@ const root=path.resolve(__dirname,'../models'),pref=path.join(__dirname,'private
 const defaultModel='Qwen4-35B-A3B'
 const hash=s=>crypto.createHash('sha256').update(s).digest('hex')
 const projector=name=>/mmproj/i.test(path.basename(name))
+const bin=path.resolve(__dirname,'../bin')
+function serverFor(file,local=process.env.LOCALAPPDATA){
+ // The bundled mtmd in b13002 cannot load the Muse Glimmer 1.5 projector.
+ if(local&&path.isAbsolute(local)&&/^Muse-Glimmer-1\.5-/i.test(path.basename(file))){
+  const exe=path.join(local,'QwenTeam','Muse-Glimmer-Trial','runtime','llama-server.exe')
+  if(fs.existsSync(exe)){
+   const env={...process.env}
+   const key=Object.keys(env).find(k=>k.toUpperCase()==='PATH')||'PATH'
+   env[key]=bin+path.delimiter+(env[key]||'')
+   return {exe,env}
+  }
+ }
+ return {exe:path.join(bin,'llama-server.exe')}
+}
 function groups(names){
  const all=new Set(names),models=[]
  for(const name of names){
@@ -31,7 +45,9 @@ function inventory(dir=root,localFiles){
    const proxy=path.relative(dir,file).replaceAll('\\','/')==='Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf'
    const mm=proxy?vision.find(n=>n==='mmproj-Qwen4-35B-A3B-Q8_0.gguf'):vision[0]
    const reason=!m.complete?'ไฟล์ไม่ครบ':!mm?'ไม่มี mmproj':!proxy&&vision.length>1?'มีหลาย mmproj':''
-   rows.push({id:proxy?defaultModel:hash(file),file,mm:mm&&path.join(folder,mm),label:m.name.replace(/(-00001-of-\d+)?\.gguf$/i,''),reason})
+   let label=m.name.replace(/(-00001-of-\d+)?\.gguf$/i,'')
+   if(folder!==dir&&/^(?:UD-)?I?Q\d[\w.-]*$/i.test(label))label=path.basename(folder)+' • '+label.toUpperCase()
+   rows.push({id:proxy?defaultModel:hash(file),file,mm:mm&&path.join(folder,mm),label,reason})
   }
   for(const e of entries)if(e.isDirectory()&&!e.name.startsWith('.'))scan(path.join(folder,e.name))
  }
@@ -62,7 +78,8 @@ async function chat(body,signal){
   if(!runtime){
    const key=crypto.randomUUID()
    model='cu-'+crypto.randomUUID()
-   const child=spawn(path.resolve(root,'../bin/llama-server.exe'),['-m',m.file,'--mmproj',m.mm,'--alias',model,'--host','127.0.0.1','--port','18843','--api-key',key,'-c','16384','--fit','on','--jinja'],{windowsHide:true,stdio:'ignore'})
+   const {exe,env}=serverFor(m.file)
+   const child=spawn(exe,['-m',m.file,'--mmproj',m.mm,'--alias',model,'--host','127.0.0.1','--port','18843','--api-key',key,'-c','16384','--fit','on','--jinja'],{env,windowsHide:true,stdio:'ignore'})
    runtime={child,key,model}
    const clear=()=>{if(runtime?.child===child)runtime=null}
    child.once('error',clear).once('exit',clear)
@@ -177,5 +194,5 @@ function status(){
  const localFiles=[]
  return {selected,models:inventory(root,localFiles).map(({id,label,reason})=>({id,label,reason})),localFiles,running,bytes,total,message}
 }
-module.exports={chat,select,status,lookup,install,cancel:()=>job?.controller.abort(),groups,inventory,download,recommend}
+module.exports={chat,select,status,lookup,install,cancel:()=>job?.controller.abort(),groups,inventory,download,recommend,serverFor}
 

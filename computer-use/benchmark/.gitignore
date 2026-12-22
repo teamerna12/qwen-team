@@ -1,0 +1,6 @@
+# Generated reports and local runs may include workbook or account details.
+/comparison.html
+/results-*/
+/auto-*.json
+/auto-*.html
+/excel-online-*.json
